@@ -8,14 +8,13 @@ COMPUTE_CAPABILITY_MINIMUM_NUMBER=8
 
 # Variables passed from Terraform
 BUCKET="${s3_bucket}"
+FQDN="${fqdn}"
+ZONE_ID="${route53_zone_id}"
 LLM_FRAMEWORK="${llm_framework}"
 LLM_MODEL="${llm_model}"
 MODEL_CACHE_BUCKET="${model_cache_bucket}"
-OPENCLAW_TEMPERATURE="${openclaw_temperature}"
-OPENCLAW_MAX_TOKENS="${openclaw_max_tokens}"
 TF_NAME_PREFIX="${name_prefix}"
 DOCKERHUB_ECR_URL="${dockerhub_ecr_url}"
-GITHUB_ECR_URL="${github_ecr_url}"
 MODEL_VOLUME_SIZE="${model_volume_size}"
 MODEL_VOLUME_IOPS="${model_volume_iops}"
 MODEL_VOLUME_THROUGHPUT="${model_volume_throughput}"
@@ -81,6 +80,9 @@ TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-m
 INSTANCE_ID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
 AZ=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
 REGION="$${AZ%?}"
+PRIVATE_IP=$(curl -s \
+          -H "X-aws-ec2-metadata-token: $TOKEN" \
+            http://169.254.169.254/latest/meta-data/local-ipv4)
 BACKUP_KEY="environments/$${TF_NAME_PREFIX}/openclaw-backup.tar.gz"
 
 echo "Instance ID: $${INSTANCE_ID}"
@@ -93,7 +95,7 @@ if [ -f /etc/os-release ]; then
     echo "max_parallel_downloads=10" >> /etc/dnf/dnf.conf
     
     dnf update -y --exclude=nvidia-*,cuda-*
-    dnf install -y jq curl-minimal docker    
+    dnf install -y jq curl-minimal docker 
     systemctl enable --now docker
     
     echo "Checking for NVIDIA GPU hw..."
@@ -106,7 +108,26 @@ if [ -f /etc/os-release ]; then
       else
         echo "🔄 Drivers missing. Initiating manual installation via dnf..."
         dnf install -y kernel-devel kernel-headers
-        dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel9/x86_64/cuda-rhel9.repo
+        ARCH=$(uname -m)
+
+        case "$ARCH" in
+          x86_64)
+            CUDA_REPO="https://developer.download.nvidia.com/compute/cuda/repos/rhel9/x86_64/cuda-rhel9.repo"
+            ;;
+          aarch64)
+            CUDA_REPO="https://developer.download.nvidia.com/compute/cuda/repos/rhel9/sbsa/cuda-rhel9.repo"
+            ;;
+          arm64)
+            CUDA_REPO="https://developer.download.nvidia.com/compute/cuda/repos/rhel9/sbsa/cuda-rhel9.repo"
+            ;;
+          *)
+            echo "Unsupported architecture: $ARCH"
+            exit 1
+            ;;
+        esac
+
+        echo "Using CUDA repository: $CUDA_REPO"
+        dnf config-manager --add-repo "$CUDA_REPO"
         dnf clean all
         dnf module enable -y nvidia-driver:latest-dkms
         dnf install -y nvidia-driver nvidia-settings nvidia-container-toolkit
@@ -131,34 +152,71 @@ if [ -f /etc/os-release ]; then
   fi
 fi
 
-# Spot interruption monitor
-cat > /usr/local/bin/spot-monitor.sh << 'EOF'
-#!/bin/bash
-set -euo pipefail
-while true; do
-  TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 60" 2>/dev/null || echo "")
-  if [ -n "$TOKEN" ]; then
-    if curl -s -H "X-aws-ec2-metadata-token: $TOKEN" -m 3 http://169.254.169.254/latest/meta-data/spot/instance-action > /dev/null 2>&1; then
-      echo "[$(date)] [SPOT WARNING] Interruption notice received!"
-      INSTANCE_ID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
-      tar -czf /tmp/spot-emergency-backup.tar.gz -C /data openclaw 2>/dev/null || true
-      aws s3 cp /tmp/spot-emergency-backup.tar.gz "s3://${s3_bucket}/instances/$${INSTANCE_ID}/emergency-backup-$(date +%s).tar.gz" --no-progress || true
-      rm -f /tmp/spot-emergency-backup.tar.gz
-      echo "[$(date)] Emergency backup completed."
-    fi
-  fi
-  sleep 5
-done
-EOF
-chmod +x /usr/local/bin/spot-monitor.sh
-nohup /usr/local/bin/spot-monitor.sh > /var/log/spot-monitor.log 2>&1 &
+# =============================================
+# Robust Volume ID Detection using known characteristics
+# =============================================
+echo "Detecting model storage EBS volume..."
 
+echo "Looking for volume with size=$${MODEL_VOLUME_SIZE}GB, IOPS=$${MODEL_VOLUME_IOPS}, Throughput=$${MODEL_VOLUME_THROUGHPUT}"
+
+VOLUME_ID=$(aws ec2 describe-volumes \
+  --filters \
+    "Name=attachment.instance-id,Values=$${INSTANCE_ID}" \
+    "Name=volume-type,Values=gp3" \
+    "Name=size,Values=$${MODEL_VOLUME_SIZE}" \
+  --query "Volumes[0].VolumeId" \
+  --output text 2>/dev/null || echo "None")
+
+# Fallback: Match by IOPS (if size filter doesn't work)
+if [ "$VOLUME_ID" = "None" ] || [ -z "$VOLUME_ID" ]; then
+  VOLUME_ID=$(aws ec2 describe-volumes \
+    --filters \
+      "Name=attachment.instance-id,Values=$${INSTANCE_ID}" \
+      "Name=volume-type,Values=gp3" \
+    --query "Volumes[?Iops == \`$${MODEL_VOLUME_IOPS}\`].VolumeId" \
+    --output text 2>/dev/null || echo "None")
+fi
+
+if [ -n "$VOLUME_ID" ] && [ "$VOLUME_ID" != "None" ]; then
+  echo "✅ Found model storage volume: $VOLUME_ID"
+  MODEL_VOLUME_ID="$VOLUME_ID"
+else
+  echo "⚠️ Could not find model volume by characteristics"
+  exit 1
+fi
+
+#ROOT_PARTITION=$(lsblk -nlpo NAME,MOUNTPOINT | awk '$2=="/"{print $1}')
+#ROOT_DISK=$(lsblk -nlo PKNAME "$ROOT_PARTITION" | head -n1)
+#if [ -z "$ROOT_DISK" ]; then ROOT_DISK=$(basename "$ROOT_PARTITION"); fi
+
+#DATA_DEVICE=$(lsblk -dnlpo NAME | grep -v "$ROOT_DISK" | head -n1)
 # Storage Setup
-ROOT_PARTITION=$(lsblk -nlpo NAME,MOUNTPOINT | awk '$2=="/"{print $1}')
-ROOT_DISK=$(lsblk -nlo PKNAME "$ROOT_PARTITION" | head -n1)
-if [ -z "$ROOT_DISK" ]; then ROOT_DISK=$(basename "$ROOT_PARTITION"); fi
+#ROOT_PARTITION=$(lsblk -nlpo NAME,MOUNTPOINT | awk '$2=="/"{print $1}')
+#ROOT_DISK=$(lsblk -nlo PKNAME "$ROOT_PARTITION" | head -n1)
+#if [ -z "$ROOT_DISK" ]; then ROOT_DISK=$(basename "$ROOT_PARTITION"); fi
 
-DATA_DEVICE=$(lsblk -dnlpo NAME | grep -v "$ROOT_DISK" | head -n1)
+#DATA_DEVICE=$(lsblk -dnlpo NAME | grep -v "$ROOT_DISK" | head -n1)
+
+# =============================================
+# Locate the Linux block device for the model volume
+# =============================================
+
+TARGET_SERIAL="$${MODEL_VOLUME_ID//-/}"
+DATA_DEVICE=""
+
+while read -r DEV SERIAL; do
+    if [[ "$SERIAL" == "$TARGET_SERIAL" ]]; then
+        DATA_DEVICE="/dev/$DEV"
+        break
+    fi
+done < <(lsblk -dn -o NAME,SERIAL)
+
+if [[ -z "$DATA_DEVICE" ]]; then
+    echo "ERROR: Could not locate block device for $MODEL_VOLUME_ID"
+    exit 1
+fi
+
+echo "Model volume is $${DATA_DEVICE}"
 
 if [ -n "$DATA_DEVICE" ]; then
   echo "Found additional volume: $DATA_DEVICE"
@@ -169,44 +227,11 @@ if [ -n "$DATA_DEVICE" ]; then
     mkdir -p /data
     mount "$DATA_DEVICE" /data
     DATA_UUID=$(blkid -s UUID -o value "$DATA_DEVICE")
-    echo "UUID=$${DATA_UUID} /data ext4 defaults,nofail,discard 0 2" >> /etc/fstab
-    echo "/data/docker /var/lib/docker none bind 0 0" >> /etc/fstab
+    awk '$2=="/data" {found=1} END{exit !found}' /etc/fstab || echo "UUID=$DATA_UUID /data ext4 defaults,nofail,discard 0 2" >> /etc/fstab
+    awk '$2=="/var/lib/docker" {found=1} END{exit !found}' /etc/fstab || echo "/data/docker /var/lib/docker none bind 0 0" >> /etc/fstab
   fi
-  mkdir -p /data/docker /data/openclaw/agents/main/agent /data/openclaw/workspace
+  mkdir -p /data/docker
   mkdir -p $${VLLM_LOCAL_DIR}
-
-  # =============================================
-  # Robust Volume ID Detection using known characteristics
-  # =============================================
-  echo "Detecting model storage EBS volume..."
-
-  echo "Looking for volume with size=$${MODEL_VOLUME_SIZE}GB, IOPS=$${MODEL_VOLUME_IOPS}, Throughput=$${MODEL_VOLUME_THROUGHPUT}"
-
-  VOLUME_ID=$(aws ec2 describe-volumes \
-    --filters \
-      "Name=attachment.instance-id,Values=$${INSTANCE_ID}" \
-      "Name=volume-type,Values=gp3" \
-      "Name=size,Values=$${MODEL_VOLUME_SIZE}" \
-    --query "Volumes[0].VolumeId" \
-    --output text 2>/dev/null || echo "None")
-
-  # Fallback: Match by IOPS (if size filter doesn't work)
-  if [ "$VOLUME_ID" = "None" ] || [ -z "$VOLUME_ID" ]; then
-    VOLUME_ID=$(aws ec2 describe-volumes \
-      --filters \
-        "Name=attachment.instance-id,Values=$${INSTANCE_ID}" \
-        "Name=volume-type,Values=gp3" \
-      --query "Volumes[?Iops == \`$${MODEL_VOLUME_IOPS}\`].VolumeId" \
-      --output text 2>/dev/null || echo "None")
-  fi
-
-  if [ -n "$VOLUME_ID" ] && [ "$VOLUME_ID" != "None" ]; then
-    echo "✅ Found model storage volume: $VOLUME_ID"
-    export MODEL_VOLUME_ID="$VOLUME_ID"
-  else
-    echo "⚠️ Could not find model volume by characteristics"
-    export MODEL_VOLUME_ID=""
-  fi
 
   systemctl stop docker || true
   mv /var/lib/docker /data/docker 2>/dev/null || true
@@ -215,7 +240,6 @@ if [ -n "$DATA_DEVICE" ]; then
   systemctl start docker
 else
   echo "Warning: No additional volume found."
-  mkdir -p /data/openclaw/agents/main/agent /data/openclaw/workspace
   mkdir -p $${VLLM_LOCAL_DIR}
 fi
 chmod -R 755 /data
@@ -245,7 +269,6 @@ echo "Elapsed time: $${runtime} seconds"
 # Convert model name to HF cache folder format (e.g., models--meta-llama--Llama-3-8b-Instruct)
 HF_FOLDER="models--$${LLM_MODEL//\//--}"
 S3_BUCKET="s3://$${MODEL_CACHE_BUCKET}/hf-cache"
-#LOCAL_CACHE="$${VLLM_LOCAL_DIR}/.cache/huggingface/hub"
 LOCAL_CACHE="$${VLLM_LOCAL_DIR}/hub"
 
 echo "Checking S3 for cached version of $LLM_MODEL on S3..."
@@ -263,6 +286,24 @@ else
     SHOULD_UPLOAD=true
 fi
 
+# --- NEW PATH RESOLUTION LOGIC ---
+# If the cache exists locally, find the actual snapshot directory containing the config files
+if [ -d "$LOCAL_CACHE/$HF_FOLDER/snapshots" ]; then
+    SNAPSHOT_DIR=$(ls -d $LOCAL_CACHE/$HF_FOLDER/snapshots/* 2>/dev/null | head -n 1)
+    if [ -n "$SNAPSHOT_DIR" ]; then
+        # Extract just the hash folder name (e.g. 1234abcd...)
+        SNAPSHOT_HASH=$(basename "$SNAPSHOT_DIR")
+        CONTAINER_MODEL_PATH="/root/.cache/huggingface/hub/$HF_FOLDER/snapshots/$SNAPSHOT_HASH"
+        echo "Resolved local model target path for container: $CONTAINER_MODEL_PATH"
+    else
+        CONTAINER_MODEL_PATH="$${LLM_MODEL}"
+    fi
+else
+    # Fallback if your S3 cache is completely empty or unstructured yet
+    CONTAINER_MODEL_PATH="$${LLM_MODEL}"
+fi
+# ---------------------------------
+
 echo "Preparing Containerized vllm Engine..."
 
 echo "Detecting hw capabilities for tuning..."
@@ -272,9 +313,11 @@ CPU_CAPABILITY="baseline"
 
 # GPU Detection + Memory Check
 if command -v nvidia-smi >/dev/null 2>&1; then
+  GPU_COUNT=$(nvidia-smi -L | wc -l)
   if nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | grep -q '[0-9]'; then
     HAS_GPU=true
     GPU_MEMORY_GB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -n1 | awk '{print int($1/1024)}')
+
     echo "✅ NVIDIA GPU detected with $${GPU_MEMORY_GB} GB VRAM"
   fi
 fi
@@ -302,22 +345,44 @@ fi
 
 # Default values
 MAX_MODEL_LEN=16384
-TENSOR_PARALLEL=1
+# # Cap TENSOR_PARALLEL at 4
+if [ "$GPU_COUNT" -gt 4 ]; then
+    TENSOR_PARALLEL=4
+else
+    TENSOR_PARALLEL=$GPU_COUNT
+fi
+if [ "$TENSOR_PARALLEL" -lt 1 ]; then
+  TENSOR_PARALLEL=1
+fi
 DOCKER_FLAGS=""
 VLLM_ARGS=""
 
 if [ "$HAS_GPU" = true ]; then
   echo "🎯 GPU Detected - Optimizing for GPU acceleration"
-    DOCKER_FLAGS="--gpus all"
-  if [ "$GPU_MEMORY_GB" -ge 38 ]; then
-    MAX_MODEL_LEN=32768
-    TENSOR_PARALLEL=2
-  elif [ "$GPU_MEMORY_GB" -ge 22 ]; then
-    MAX_MODEL_LEN=24576
+  DOCKER_FLAGS="--gpus all"
+  if [ "$GPU_MEMORY_GB" -ge 70 ]; then      # A100 / H100 (80GB)
+    MAX_MODEL_LEN=65536
+    GPU_MEMORY_UTILIZATION=0.92
+  elif [ "$GPU_MEMORY_GB" -ge 35 ]; then    # A10G (24GB) or L4 (24GB) shouldn't hit this. This catches A100-40GB
+    MAX_MODEL_LEN=16384
+    GPU_MEMORY_UTILIZATION=0.90
+  elif [ "$GPU_MEMORY_GB" -ge 22 ]; then    # L4 / A10G (24GB) or lower
+    MAX_MODEL_LEN=8192    # drop this back to 4096 if running into issues
+    GPU_MEMORY_UTILIZATION=0.85
   else
     MAX_MODEL_LEN=8192
+    GPU_MEMORY_UTILIZATION=0.82
+  fi
+
+  if [ "$GPU_MEMORY_GB" -ge 22 ] && [ "$GPU_MEMORY_GB" -le 30 ]; then
+    echo "🔧 Applying L4 / g6.xlarge optimizations"
+    VLLM_ARGS="$VLLM_ARGS --enable-chunked-prefill"   # Helps with variable agent prompt lengths
+    VLLM_ARGS="$VLLM_ARGS --max-num-seqs 16"           # Conservative batch size for L4; tune up if needed
   fi
 fi
+
+export MAX_MODEL_LEN
+echo "⚠️ Balancing Budgets: Total Window=$${MAX_MODEL_LEN}"
 
 # =============================================
 # Determine best vLLM tool-call-parser based on model name
@@ -373,6 +438,11 @@ if [ -n "$${VLLM_DTYPE}" ]; then
 fi
 if [ -n "$${VLLM_KV_CACHE_DTYPE}" ]; then
   VLLM_ARGS="$VLLM_ARGS --kv-cache-dtype $${VLLM_KV_CACHE_DTYPE}"
+
+  # If using FP8 KV cache, calculate scales dynamically to preserve model quality
+  if [ "$${VLLM_KV_CACHE_DTYPE}" = "fp8" ]; then
+    VLLM_ARGS="$VLLM_ARGS --calculate-kv-scales"
+  fi 
 fi
 if [ "$${VLLM_ENFORCE_EAGER}" = "true" ]; then
   VLLM_ARGS="$VLLM_ARGS --enforce-eager"
@@ -396,7 +466,7 @@ docker run -d \
   --shm-size=8g \
   -e HF_HUB_ENABLE_HF_TRANSFER=1 \
   $${DOCKERHUB_ECR_URL}/$${image_name} \
-  --model "$${LLM_MODEL}" \
+  --model "$CONTAINER_MODEL_PATH" \
   --port 8000 \
   --max-model-len $${MAX_MODEL_LEN} \
   --tensor-parallel-size $${TENSOR_PARALLEL} \
@@ -404,6 +474,8 @@ docker run -d \
   --enable-auto-tool-choice \
   --tool-call-parser "$${TOOL_CALL_PARSER}" \
   --served-model-name "$${LLM_MODEL}" \
+  --gpu-memory-utilization $${GPU_MEMORY_UTILIZATION} \
+  --enable-prefix-caching \
   $VLLM_ARGS
 
 # =============================================
@@ -450,190 +522,6 @@ current_time=`date +%s`
 runtime=$((current_time-start))
 echo "Elapsed time: $${runtime} seconds"
 
-# =============================================
-# Restore OpenClaw State (excluding config)
-# =============================================
-echo "Checking for OpenClaw state backup..."
-if aws s3 ls "s3://$${BUCKET}/$${BACKUP_KEY}" > /dev/null 2>&1; then
-  echo "Restoring OpenClaw state (excluding config)..."
-  aws s3 cp "s3://$${BUCKET}/$${BACKUP_KEY}" /tmp/backup.tar.gz
-  tar -xzf /tmp/backup.tar.gz -C /data --exclude="openclaw.json" || true
-  rm -f /tmp/backup.tar.gz
-  echo "✅ OpenClaw state restored"
-else
-  echo "No previous backup found - starting fresh"
-fi
-
-echo "Finalizing OpenClaw Configuration..."
-
-# Check for "thinking" or "reasoning" support
-# Inspect model info / modelfile metadata for keywords like "think" or "reason"
-
-# Default fallback settings
-REASONING_ENABLED=false
-THINKING_LEVEL="off"
-
-if [[ "$REASONING_ENABLED" == "false" ]]; then
-    echo "Attempting to query vLLM for model details..."
-    MODEL_INFO=$(curl -s -X GET "http://localhost:$${VLLM_PORT}/v1/models" | jq -r --arg model "$LLM_MODEL" '.data[] | select(.id == $model)')
-
-
-    if [[ -n "$MODEL_INFO" && "$MODEL_INFO" != "null" ]]; then
-        echo "Model info received successfully."
-        if echo "$MODEL_INFO" | grep -qiE "r1|reason|think"; then
-            REASONING_ENABLED=true
-            THINKING_LEVEL="medium"
-        fi
-    else
-        echo "WARNING: Could not retrieve model info from vLLM."
-    fi
-fi
-
-cat > /data/openclaw/openclaw.json << EOF
-{
-  "gateway": {
-    "mode": "local",
-    "bind": "lan",
-    "controlUi": {
-      "allowedOrigins": [
-        "http://localhost:18789",
-        "http://127.0.0.1:18789",
-        "http://host.docker.internal:18789"
-      ]
-    }
-  },
-  "models": {
-    "providers": {
-      "vllm": {
-        "baseUrl": "http://vllm-engine:8000/v1",
-        "apiKey": "vllm-local",
-        "api": "openai-completions",
-        "timeoutSeconds": 600,
-        "models": [
-          {
-            "id": "$${LLM_MODEL}",
-            "name": "$${LLM_MODEL}",
-            "reasoning": $REASONING_ENABLED,
-            "contextWindow": 131072,
-            "maxTokens": $${OPENCLAW_MAX_TOKENS},
-            "compat": {
-              "supportsTools": true,
-              "supportsUsageInStreaming": true
-            }
-          }
-        ]
-      }
-    },
-    "mode": "merge"
-  },
-  "agents": {
-    "defaults": {
-      "timeoutSeconds": 300,
-      "bootstrapMaxChars": 16384,
-      "workspace": "/home/node/.openclaw/workspace",
-      "thinkingDefault": "$THINKING_LEVEL",
-      "model": {
-        "primary": "vllm/$${LLM_MODEL}"
-      }
-    }
-  },
-  "tools": {
-    "profile": "coding",
-    "alsoAllow": ["exec", "browser"],
-    "web": {
-      "search": {
-        "provider": "duckduckgo",
-        "enabled": true
-      }
-    }
-  },
-  "browser": {
-    "enabled": true,
-    "defaultProfile": "openclaw",
-    "headless": true
-  },
-  "plugins": {
-    "entries": {
-      "diffs": { "enabled": true },
-      "duckduckgo": { "enabled": true }
-    }
-  }
-}
-EOF
-
-echo "✅ OpenClaw config regenerated with current settings (model $${LLM_MODEL})"
-
-# =============================================
-# Ensure Correct vllm Auth Profile
-# =============================================
-echo "Ensuring OpenClaw vllm auth profile is correct..."
-mkdir -p /data/openclaw/agents/main/agent
-cat > /data/openclaw/agents/main/agent/auth-profiles.json << EOF
-{
-  "version": 1,
-  "profiles": {
-    "vllm:default": {
-      "type": "api_key",
-      "provider": "openai",
-      "key": "vllm-local"
-    }
-  }
-}
-EOF
-
-chown -R 1000:1000 /data/openclaw
-chmod -R u+rwX,go+rX /data/openclaw
-GATEWAY_TOKEN=$(openssl rand -hex 32)
-
-echo "Tuning OpenClaw container resources based on hw..."
-if [ "$HAS_GPU" = true ]; then
-    echo "🎯 GPU Detected - Allocating generous resources for OpenClaw"
-    GPU_FLAG="--gpus all"
-    MEMORY_LIMIT="8g"           # More memory when GPU present 
-    SHM_SIZE="2g"               # Larger shared memory for browser/chromium
-    CPU_SHARES=2048
-else
-    echo "💻 CPU-only mode - Using conservative resources"
-    GPU_FLAG=""
-    if [ "$CPU_CAPABILITY" = "high" ]; then
-        MEMORY_LIMIT="6g"
-        SHM_SIZE="1g"
-        CPU_SHARES=1536
-    else
-        MEMORY_LIMIT="4g"
-        SHM_SIZE="1g"
-        CPU_SHARES=1024
-    fi
-fi
-
-echo "OpenClaw settings → Memory=$${MEMORY_LIMIT}, Shm=$${SHM_SIZE}, CPU Shares=$${CPU_SHARES}"
-
-image_name="openclaw/openclaw:latest"
-# Pull image via the cache
-docker pull $${GITHUB_ECR_URL}/$${image_name}
-
-echo "Starting OpenClaw..."
-
-docker run -d \
-  --name openclaw \
-  $GPU_FLAG \
-  --network agent-framework-net \
-  --cpu-shares $${CPU_SHARES} \
-  --memory $${MEMORY_LIMIT} \
-  --restart unless-stopped \
-  --shm-size=$${SHM_SIZE} \
-  -p 18789:18789 \
-  -v /data/openclaw:/home/node/.openclaw:z \
-  -v /data/openclaw/workspace:/home/node/.openclaw/workspace:z \
-  -e OPENCLAW_GATEWAY_TOKEN="$${GATEWAY_TOKEN}" \
-  -e TEMPERATURE=$${OPENCLAW_TEMPERATURE} \
-  --add-host=host.docker.internal:host-gateway \
-  $${GITHUB_ECR_URL}/$${image_name}
-
-# was ghcr.io/$${image_name}
-
-echo "OpenClaw app initialization handled"
-
 # Reduce EBS volume performance after model is cached (cost saving)
 if [ -n "$${MODEL_VOLUME_ID:-}" ]; then
   echo "Reducing EBS volume performance to standard levels..."
@@ -645,27 +533,26 @@ if [ -n "$${MODEL_VOLUME_ID:-}" ]; then
   echo "✅ EBS volume performance reduced"
 fi
 
-# =============================================
-# Backup Logic (State only)
-# =============================================
-backup_state() {
-  echo "[$(date)] Backing up OpenClaw state (excluding config)..."
-
-  # Backup only dynamic data, skip config files
-  tar -czf /tmp/backup.tar.gz \
-    -C /data \
-    --exclude="openclaw.json" \
-    --exclude="*.bak" \
-    openclaw 2>/dev/null || true
-
-  aws s3 cp /tmp/backup.tar.gz "s3://$${BUCKET}/$${BACKUP_KEY}" --no-progress || true
-  rm -f /tmp/backup.tar.gz
+cat >/tmp/r53.json <<EOF
+{
+  "Changes": [{
+    "Action": "UPSERT",
+    "ResourceRecordSet": {
+      "Name": "$${FQDN}",
+      "Type": "A",
+      "TTL": 30,
+      "ResourceRecords": [
+        { "Value": "$${PRIVATE_IP}" }
+      ]
+    }
+  }]
 }
+EOF
 
-(while true; do sleep 300; backup_state; done) &
-trap 'backup_state' SIGTERM
+aws route53 change-resource-record-sets \
+  --hosted-zone-id "$${ZONE_ID}" \
+  --change-batch file:///tmp/r53.json
 
-echo "openclaw gateway token is: $${GATEWAY_TOKEN}"
 
 current_time=`date +%s`
 runtime=$((current_time-start))
