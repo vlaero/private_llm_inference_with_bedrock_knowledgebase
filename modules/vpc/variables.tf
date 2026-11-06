@@ -21,6 +21,11 @@ variable "vpc_cidr" {
 variable "azs" {
   description = "Availability Zones"
   type        = list(string)
+
+  validation {
+    condition     = length(var.azs) >= 1
+    error_message = "azs must contain at least one Availability Zone."
+  }
 }
 
 variable "public_subnets" {
@@ -44,13 +49,20 @@ variable "enable_nat_gateway" {
 }
 
 variable "single_nat_gateway" {
-  type    = bool
-  default = false
+  description = "Use a single NAT Gateway for all private subnets. Mutually exclusive with one_nat_gateway_per_az."
+  type        = bool
+  default     = true
+
+  validation {
+    condition     = !(var.single_nat_gateway && var.one_nat_gateway_per_az)
+    error_message = "single_nat_gateway and one_nat_gateway_per_az are mutually exclusive; set at most one to true."
+  }
 }
 
 variable "one_nat_gateway_per_az" {
-  type    = bool
-  default = true
+  description = "Create one NAT Gateway per AZ. Mutually exclusive with single_nat_gateway."
+  type        = bool
+  default     = false
 }
 
 variable "reuse_nat_ips" {
@@ -63,6 +75,15 @@ variable "external_nat_ip_ids" {
   description = "List of Elastic IP allocation IDs to reuse"
   type        = list(string)
   default     = []
+
+  validation {
+    condition = (
+      !var.enable_nat_gateway
+      || length(var.external_nat_ip_ids) == 0
+      || length(var.external_nat_ip_ids) >= (var.single_nat_gateway ? 1 : length(var.azs))
+    )
+    error_message = "external_nat_ip_ids, if populated, must contain at least one allocation ID per NAT gateway (1 if single_nat_gateway is true, otherwise one per AZ)."
+  }
 }
 
 variable "tags" {

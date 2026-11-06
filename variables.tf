@@ -21,15 +21,20 @@ variable "az_count" {
 
 # NAT Gateway Options
 variable "one_nat_gateway_per_az" {
-  description = "Create one NAT Gateway per AZ (recommended for production)"
+  description = "Create one NAT Gateway per AZ. Mutually exclusive with single_nat_gateway."
   type        = bool
-  default     = true
+  default     = false
 }
 
 variable "single_nat_gateway" {
-  description = "Use single NAT Gateway (cheaper for dev/non-prod)"
+  description = "Use a single NAT Gateway for all private subnets (cheaper, but no AZ fault tolerance on egress). Mutually exclusive with one_nat_gateway_per_az."
   type        = bool
-  default     = false
+  default     = true
+
+  validation {
+    condition     = !(var.single_nat_gateway && var.one_nat_gateway_per_az)
+    error_message = "single_nat_gateway and one_nat_gateway_per_az are mutually exclusive; set at most one to true."
+  }
 }
 
 # === VPC Endpoints - Select which ones to create ===
@@ -85,6 +90,11 @@ variable "azs" {
   description = "List of Availability Zones to use"
   type        = list(string)
   default     = ["ap-southeast-4a", "ap-southeast-4b", "ap-southeast-4c"]
+
+  validation {
+    condition     = length(var.azs) >= 1
+    error_message = "azs must contain at least one Availability Zone."
+  }
 }
 
 variable "public_subnets" {
@@ -121,6 +131,15 @@ variable "external_nat_ip_ids" {
   description = "List of existing Elastic IP allocation IDs to reuse for NAT Gateway"
   type        = list(string)
   default     = []
+
+  validation {
+    condition = (
+      !var.enable_nat_gateway
+      || length(var.external_nat_ip_ids) == 0
+      || length(var.external_nat_ip_ids) >= (var.single_nat_gateway ? 1 : length(var.azs))
+    )
+    error_message = "external_nat_ip_ids, if populated, must contain at least one allocation ID per NAT gateway (1 if single_nat_gateway is true, otherwise one per AZ)."
+  }
 }
 
 variable "vpc_flow_logs_retention_in_days" {
@@ -219,6 +238,11 @@ variable "llm_framework" {
   description = "LLM backend to use: 'ollama' or 'vllm'"
   type        = string
   default     = "ollama"
+
+  validation {
+    condition     = contains(["ollama", "vllm"], lower(var.llm_framework))
+    error_message = "llm_framework must be either 'ollama' or 'vllm'."
+  }
 }
 variable "openclaw_temperature" {
   description = "Temperature setting for OpenClaw responses"
