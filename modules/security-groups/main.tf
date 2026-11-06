@@ -3,12 +3,11 @@
 locals {
   # Map the framework selected at the root level to the port that the
   # inference server listens on inside the app-tier instances.
-  # Ollama -> 11434, vLLM -> 8000 (the Inferentia2/Neuron path is still
-  # vLLM and also serves on 8000).
+  # Ollama -> 11434, vLLM -> 8000. The Inferentia2/Neuron path is still
+  # vLLM and therefore also serves on 8000.
   llm_framework_ports = {
     ollama = 11434
     vllm   = 8000
-    inf2   = 8000
   }
   llm_port = lookup(local.llm_framework_ports, lower(var.llm_framework), 8000)
 }
@@ -22,9 +21,20 @@ module "sg_alb" {
   description = "Security group for public ALB"
   vpc_id      = var.vpc_id
 
-  ingress_rules       = ["http-80-tcp", "https-443-tcp"]
-  ingress_cidr_blocks = ["0.0.0.0/0"]
-  egress_rules        = ["all-all"]
+  # The ALB only listens on the inference port required by llm_framework.
+  # The ALB listener and target group health check must bind to the same
+  # port (health check port = "traffic-port").
+  ingress_with_cidr_blocks = [
+    {
+      from_port   = local.llm_port
+      to_port     = local.llm_port
+      protocol    = "tcp"
+      description = "Public ingress to ALB (${var.llm_framework})"
+      cidr_blocks = "0.0.0.0/0"
+    }
+  ]
+
+  egress_rules = ["all-all"]
 
   tags = var.tags
 }

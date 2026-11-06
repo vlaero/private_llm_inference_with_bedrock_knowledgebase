@@ -14,13 +14,13 @@ variable "vpc_id" {
 }
 
 variable "llm_framework" {
-  description = "Inference framework running on the app-tier instances. Determines which port the ALB forwards to: 'ollama' (11434), 'vllm' (8000), or 'inf2' (Inferentia2/Neuron vLLM, also 8000)."
+  description = "Inference framework running on the app-tier instances. Determines the port used for both ALB ingress and ALB->app traffic: 'ollama' (11434) or 'vllm' (8000). The Inferentia2/Neuron path uses vLLM and therefore the same port as 'vllm'."
   type        = string
   default     = "ollama"
 
   validation {
-    condition     = contains(["ollama", "vllm", "inf2"], lower(var.llm_framework))
-    error_message = "llm_framework must be one of 'ollama', 'vllm', or 'inf2'."
+    condition     = contains(["ollama", "vllm"], lower(var.llm_framework))
+    error_message = "llm_framework must be either 'ollama' or 'vllm'."
   }
 }
 
