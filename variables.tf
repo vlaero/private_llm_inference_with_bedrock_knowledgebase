@@ -37,53 +37,28 @@ variable "single_nat_gateway" {
   }
 }
 
-# === VPC Endpoints - Select which ones to create ===
-variable "enable_s3_endpoint" {
-  description = "Enable S3 Gateway Endpoint"
-  type        = bool
-  default     = true
-}
-
-variable "enable_ecr_endpoint" {
-  description = "Enable ECR API + DKR Interface Endpoints"
-  type        = bool
-  default     = true
-}
-
-variable "enable_ssm_endpoint" {
-  description = "Enable SSM and SSMMessages endpoints"
-  type        = bool
-  default     = true
-}
-
-variable "enable_logs_endpoint" {
-  description = "Enable CloudWatch Logs endpoint"
-  type        = bool
-  default     = true
-}
-
-variable "enable_ecs_endpoint" {
-  description = "Enable ECS and ECS-Agent endpoints"
-  type        = bool
-  default     = false
-}
-
-variable "enable_ec2_endpoint" {
-  description = "Enable EC2 and EC2Messages endpoints"
-  type        = bool
-  default     = false
-}
-
-variable "enable_kms_endpoint" {
-  description = "Enable KMS endpoint"
-  type        = bool
-  default     = false
-}
-
-variable "enable_secretsmanager_endpoint" {
-  description = "Enable Secrets Manager endpoint"
-  type        = bool
-  default     = false
+# === VPC Endpoints ===
+# Override map for the endpoint catalogue in modules/vpc-endpoints/main.tf.
+# Unlisted keys fall back to their catalogue default, so this map only needs
+# the endpoints you want to differ from the defaults.
+# Defaults: s3, ecr_api, ecr_dkr, ssm, ssmmessages, logs = true;
+# everything else = false.
+# Example:
+#   vpc_endpoints = {
+#     sts             = true
+#     kms             = true
+#     secretsmanager  = true
+#     bedrock_runtime = true
+#     monitoring      = true
+#     sagemaker_api   = true
+#   }
+# Keys unavailable in ap-southeast-4 (will fail at apply if enabled):
+# sagemaker_featurestore_runtime, bedrock_agent, bedrock_agent_runtime,
+# bedrock_agentcore.
+variable "vpc_endpoints" {
+  description = "Per-endpoint enable/disable overrides for VPC endpoints. Keys must match entries in the module endpoint catalogue."
+  type        = map(bool)
+  default     = {}
 }
 
 variable "azs" {

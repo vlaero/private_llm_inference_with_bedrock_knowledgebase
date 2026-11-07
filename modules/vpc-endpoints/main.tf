@@ -1,123 +1,250 @@
 # vpc-endpoints/main.tf
 
+data "aws_region" "current" {}
+
 ############################################
-# Endpoint Definitions (Data-Driven)
+# Endpoint catalogue
 ############################################
+# Single source of truth for every endpoint this module can create.
+#
+#   service         Endpoint service name. Short names are expanded by the
+#                   upstream module to com.amazonaws.<region>.<service>.
+#                   Supply a full name when the AWS prefix is not
+#                   com.amazonaws (see sagemaker_studio).
+#   type            "Gateway" (route-table attached; no SG, no private DNS)
+#                   or "Interface"
+#   private_dns     private_dns_enabled for Interface endpoints; null for
+#                   Gateway
+#   default_enabled created when var.endpoints does not mention the key
+#
+# Adding an endpoint: add an entry below. Toggling one: set its key in
+# var.endpoints (root: var.vpc_endpoints).
 locals {
-  endpoint_definitions = {
-    # Gateway endpoint
+  endpoint_catalogue = {
+
+    # --- Default-on endpoints (preserve pre-refactor behaviour) ---
+
     s3 = {
-      enabled = var.enable_s3_endpoint
-      config = {
-        service         = "s3"
-        service_type    = "Gateway"
-        route_table_ids = var.private_route_table_ids
-      }
+      service         = "s3"
+      type            = "Gateway"
+      private_dns     = null
+      default_enabled = true
     }
 
-    # ECR
     ecr_api = {
-      enabled = var.enable_ecr_endpoint
-      config = {
-        service             = "ecr.api"
-        private_dns_enabled = true
-      }
+      service         = "ecr.api"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = true
     }
 
     ecr_dkr = {
-      enabled = var.enable_ecr_endpoint
-      config = {
-        service             = "ecr.dkr"
-        private_dns_enabled = true
-      }
+      service         = "ecr.dkr"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = true
     }
 
-    # SSM
     ssm = {
-      enabled = var.enable_ssm_endpoint
-      config = {
-        service             = "ssm"
-        private_dns_enabled = true
-      }
+      service         = "ssm"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = true
     }
 
     ssmmessages = {
-      enabled = var.enable_ssm_endpoint
-      config = {
-        service             = "ssmmessages"
-        private_dns_enabled = true
-      }
+      service         = "ssmmessages"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = true
     }
 
-    # Logs
     logs = {
-      enabled = var.enable_logs_endpoint
-      config = {
-        service             = "logs"
-        private_dns_enabled = true
-      }
+      service         = "logs"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = true
     }
 
-    # ECS
+    # --- Default-off endpoints (pre-existing) ---
+
     ecs = {
-      enabled = var.enable_ecs_endpoint
-      config = {
-        service             = "ecs"
-        private_dns_enabled = true
-      }
+      service         = "ecs"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = false
     }
 
     ecs_agent = {
-      enabled = var.enable_ecs_endpoint
-      config = {
-        service             = "ecs-agent"
-        private_dns_enabled = true
-      }
+      service         = "ecs-agent"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = false
     }
 
-    # EC2
     ec2 = {
-      enabled = var.enable_ec2_endpoint
-      config = {
-        service             = "ec2"
-        private_dns_enabled = true
-      }
+      service         = "ec2"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = false
     }
 
     ec2messages = {
-      enabled = var.enable_ec2_endpoint
-      config = {
-        service             = "ec2messages"
-        private_dns_enabled = true
-      }
+      service         = "ec2messages"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = false
     }
 
-    # KMS
     kms = {
-      enabled = var.enable_kms_endpoint
-      config = {
-        service             = "kms"
-        private_dns_enabled = true
-      }
+      service         = "kms"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = false
     }
 
-    # Secrets Manager
     secretsmanager = {
-      enabled = var.enable_secretsmanager_endpoint
-      config = {
-        service             = "secretsmanager"
-        private_dns_enabled = true
-      }
+      service         = "secretsmanager"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = false
     }
+
+    # --- Default-off endpoints (newly selectable) ---
+
+    sts = {
+      service         = "sts"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = false
+    }
+
+    # CloudWatch metrics
+    monitoring = {
+      service         = "monitoring"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = false
+    }
+
+    lambda = {
+      service         = "lambda"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = false
+    }
+
+    # --- SageMaker ---
+
+    sagemaker_api = {
+      service         = "sagemaker.api"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = false
+    }
+
+    sagemaker_runtime = {
+      service         = "sagemaker.runtime"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = false
+    }
+
+    # NOT published in ap-southeast-4 as of the last describe-vpc-endpoint-services
+    # check. Enabling this will fail at apply until AWS publishes the service.
+    sagemaker_featurestore_runtime = {
+      service         = "sagemaker.featurestore-runtime"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = false
+    }
+
+    # SageMaker Studio uses the non-standard prefix
+    # aws.sagemaker.<region>.studio, not com.amazonaws.<region>.<service>,
+    # so the fully-qualified name is supplied rather than a short name.
+    sagemaker_studio = {
+      service         = "aws.sagemaker.${data.aws_region.current.region}.studio"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = false
+    }
+
+    # --- Bedrock ---
+
+    bedrock = {
+      service         = "bedrock"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = false
+    }
+
+    bedrock_runtime = {
+      service         = "bedrock-runtime"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = false
+    }
+
+    # NOT published in ap-southeast-4 as of the last describe-vpc-endpoint-services
+    # check. Enabling this will fail at apply until AWS publishes the service.
+    bedrock_agent = {
+      service         = "bedrock-agent"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = false
+    }
+
+    # NOT published in ap-southeast-4 as of the last describe-vpc-endpoint-services
+    # check. Enabling this will fail at apply until AWS publishes the service.
+    bedrock_agent_runtime = {
+      service         = "bedrock-agent-runtime"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = false
+    }
+
+    bedrock_mantle = {
+      service         = "bedrock-mantle"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = false
+    }
+
+    # NOT published in ap-southeast-4 as of the last describe-vpc-endpoint-services
+    # check. Enabling this will fail at apply until AWS publishes the service.
+    bedrock_agentcore = {
+      service         = "bedrock-agentcore"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = false
+    }
+  }
+
+  ############################################
+  # Resolve which endpoints to create
+  ############################################
+  # var.endpoints is an override map: unmentioned keys fall back to the
+  # catalogue default, so a partial map does not silently disable defaults.
+  endpoint_enabled = {
+    for name, cfg in local.endpoint_catalogue :
+    name => lookup(var.endpoints, name, cfg.default_enabled)
   }
 
   ############################################
   # Build final endpoints map
   ############################################
   endpoints = {
-    for name, ep in local.endpoint_definitions :
+    for name, cfg in local.endpoint_catalogue :
     name => merge(
-      ep.config,
+      {
+        service           = cfg.service
+        vpc_endpoint_type = cfg.type
+      },
+      cfg.type == "Gateway" ? {
+        route_table_ids = var.private_route_table_ids
+        } : {
+        private_dns_enabled = cfg.private_dns
+      },
       {
         tags = merge(
           var.tags,
@@ -127,78 +254,83 @@ locals {
         )
       }
     )
-    if ep.enabled
+    if local.endpoint_enabled[name]
   }
 
   ############################################
-  # Validation Logic
+  # Validation logic
   ############################################
-
   gateway_endpoints = {
-    for name, ep in local.endpoint_definitions :
-    name => ep
-    if ep.enabled && try(ep.config.service_type, "") == "Gateway"
+    for name, cfg in local.endpoint_catalogue :
+    name => cfg
+    if local.endpoint_enabled[name] && cfg.type == "Gateway"
   }
 
   interface_endpoints = {
-    for name, ep in local.endpoint_definitions :
-    name => ep
-    if ep.enabled && try(ep.config.service_type, "Interface") == "Interface"
+    for name, cfg in local.endpoint_catalogue :
+    name => cfg
+    if local.endpoint_enabled[name] && cfg.type == "Interface"
   }
 
   gateway_missing_route_tables = [
     for name, ep in local.gateway_endpoints :
     name
-    if !can(ep.config.route_table_ids) || length(ep.config.route_table_ids) == 0
+    if length(var.private_route_table_ids) == 0
   ]
 
-  interface_with_route_tables = [
+  interface_missing_subnets = [
     for name, ep in local.interface_endpoints :
     name
-    if can(ep.config.route_table_ids)
+    if length(var.private_subnets) == 0
   ]
 
   invalid_service_types = [
-    for name, ep in local.endpoint_definitions :
+    for name, cfg in local.endpoint_catalogue :
     name
-    if ep.enabled && !contains(
-      ["Gateway", "Interface"],
-      try(ep.config.service_type, "Interface")
-    )
+    if !contains(["Gateway", "Interface"], cfg.type)
   ]
 
   dns_on_gateway = [
     for name, ep in local.gateway_endpoints :
     name
-    if try(ep.config.private_dns_enabled, false)
+    if ep.private_dns == true
   ]
+
+  # Catch typos in var.endpoints / var.vpc_endpoints rather than silently
+  # ignoring them.
+  unknown_endpoint_overrides = setsubtract(keys(var.endpoints), keys(local.endpoint_catalogue))
 }
 
 ############################################
-# Validation Resource (Terraform ≥1.4+)
+# Validation resource (Terraform >= 1.4)
 ############################################
 resource "terraform_data" "validate_vpc_endpoints" {
   input = local.endpoints
 
   lifecycle {
     precondition {
-      condition     = length(local.gateway_missing_route_tables) == 0
-      error_message = "Gateway endpoints missing route_table_ids: ${join(", ", local.gateway_missing_route_tables)}"
+      condition     = length(local.unknown_endpoint_overrides) == 0
+      error_message = "Unknown VPC endpoint keys in var.endpoints: ${join(", ", local.unknown_endpoint_overrides)}. Valid keys are those in the endpoint catalogue in modules/vpc-endpoints/main.tf."
     }
 
     precondition {
-      condition     = length(local.interface_with_route_tables) == 0
-      error_message = "Interface endpoints must not define route_table_ids: ${join(", ", local.interface_with_route_tables)}"
+      condition     = length(local.gateway_missing_route_tables) == 0
+      error_message = "Gateway endpoints require at least one private route table ID: ${join(", ", local.gateway_missing_route_tables)}"
+    }
+
+    precondition {
+      condition     = length(local.interface_missing_subnets) == 0
+      error_message = "Interface endpoints require at least one private subnet ID: ${join(", ", local.interface_missing_subnets)}"
     }
 
     precondition {
       condition     = length(local.invalid_service_types) == 0
-      error_message = "Invalid service_type (must be Gateway or Interface): ${join(", ", local.invalid_service_types)}"
+      error_message = "Invalid endpoint type (must be Gateway or Interface): ${join(", ", local.invalid_service_types)}"
     }
 
     precondition {
       condition     = length(local.dns_on_gateway) == 0
-      error_message = "private_dns_enabled is not valid for Gateway endpoints: ${join(", ", local.dns_on_gateway)}"
+      error_message = "private_dns is not valid for Gateway endpoints: ${join(", ", local.dns_on_gateway)}"
     }
   }
 }

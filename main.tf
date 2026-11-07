@@ -46,15 +46,11 @@ module "vpc_endpoints" {
   #  sg_app_id               = module.security_groups.sg_app.security_group_id # ← Important
   sg_endpoint_id          = module.security_groups.sg_vpc_endpoints.security_group_id
 
-  enable_s3_endpoint             = var.enable_s3_endpoint
-  enable_ecr_endpoint            = var.enable_ecr_endpoint
-  enable_ssm_endpoint            = var.enable_ssm_endpoint
-  enable_logs_endpoint           = var.enable_logs_endpoint
-  enable_ecs_endpoint            = var.enable_ecs_endpoint
-  enable_ec2_endpoint            = var.enable_ec2_endpoint
-  enable_kms_endpoint            = var.enable_kms_endpoint
-  enable_secretsmanager_endpoint = var.enable_secretsmanager_endpoint
-  tags                           = var.tags
+  # Single override map; unlisted endpoints fall back to their catalogue
+  # defaults. See modules/vpc-endpoints/main.tf for the full key list.
+  endpoints = var.vpc_endpoints
+
+  tags = var.tags
 }
 
 module "backup_bucket" {
