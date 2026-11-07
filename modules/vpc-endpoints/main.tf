@@ -66,7 +66,18 @@ locals {
       default_enabled = true
     }
 
-    # --- Default-off endpoints (pre-existing) ---
+    # --- Default-off Gateway endpoints ---
+    # Gateway endpoints attach to private route tables rather than subnets,
+    # so they need no security group and no private DNS.
+
+    dynamodb = {
+      service         = "dynamodb"
+      type            = "Gateway"
+      private_dns     = null
+      default_enabled = false
+    }
+
+    # --- Default-off endpoints (pre-existing interface endpoints) ---
 
     ecs = {
       service         = "ecs"
