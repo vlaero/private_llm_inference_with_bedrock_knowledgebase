@@ -244,27 +244,27 @@ locals {
   ############################################
   # Build final endpoints map
   ############################################
+  # Both route_table_ids and private_dns_enabled are always present, with
+  # null for whichever does not apply. A ternary whose branches carry
+  # different attribute sets fails with "Inconsistent conditional result
+  # types" — Terraform requires both branches to produce the same type.
+  # Passing null to the upstream module is safe: route_table_ids is only
+  # consumed by Gateway endpoints and private_dns_enabled only by Interface
+  # endpoints.
   endpoints = {
     for name, cfg in local.endpoint_catalogue :
-    name => merge(
-      {
-        service           = cfg.service
-        vpc_endpoint_type = cfg.type
-      },
-      cfg.type == "Gateway" ? {
-        route_table_ids = var.private_route_table_ids
-        } : {
-        private_dns_enabled = cfg.private_dns
-      },
-      {
-        tags = merge(
-          var.tags,
-          {
-            Name = "${var.project}-${var.environment}-${replace(name, "_", "-")}"
-          }
-        )
-      }
-    )
+    name => {
+      service             = cfg.service
+      vpc_endpoint_type   = cfg.type
+      route_table_ids     = cfg.type == "Gateway" ? var.private_route_table_ids : null
+      private_dns_enabled = cfg.type == "Gateway" ? null : cfg.private_dns
+      tags = merge(
+        var.tags,
+        {
+          Name = "${var.project}-${var.environment}-${replace(name, "_", "-")}"
+        }
+      )
+    }
     if local.endpoint_enabled[name]
   }
 
