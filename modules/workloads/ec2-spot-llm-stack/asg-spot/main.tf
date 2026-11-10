@@ -39,7 +39,6 @@ locals {
     tensor_parallel_override = var.tensor_parallel_override
     # # private DNS record creation (used by workload userdata)
     fqdn                  = var.fqdn
-    route53_zone_arn      = var.route53_zone_arn
     route53_zone_id       = var.route53_zone_id
   }
 }
