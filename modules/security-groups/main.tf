@@ -62,30 +62,7 @@ module "sg_app" {
   tags         = var.tags
 }
 
-# 3. Database Security Group
-module "sg_db" {
-  source  = "terraform-aws-modules/security-group/aws"
-  version = "5.3.0"
-
-  name        = "${var.project}-${var.environment}-db-sg"
-  description = "Security group for database tier"
-  vpc_id      = var.vpc_id
-
-  ingress_with_source_security_group_id = [
-    {
-      from_port                = 5432
-      to_port                  = 5432
-      protocol                 = "tcp"
-      description              = "App to DB"
-      source_security_group_id = module.sg_app.security_group_id
-    }
-  ]
-
-  egress_rules = ["all-all"]
-  tags         = var.tags
-}
-
-# 4. VPC endpoints Security Group
+# 3. VPC endpoints Security Group
 module "sg_vpc_endpoints" {
   source  = "terraform-aws-modules/security-group/aws"
   version = "5.3.0"
