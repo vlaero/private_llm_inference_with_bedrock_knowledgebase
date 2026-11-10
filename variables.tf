@@ -1,31 +1,315 @@
-variable "zone_name" {
-  description = "Name of the private hosted zone, e.g. 'internal.example'."
+variable "aws_region" {
+  description = "AWS Region"
   type        = string
-  default     = null
+  default     = "ap-southeast-4"
+}
+
+variable "project" { default = "myapp" }
+variable "environment" { default = "dev" }
+
+variable "vpc_cidr" {
+  description = "VPC CIDR"
+  type        = string
+  default     = "10.0.0.0/16"
+}
+
+variable "az_count" {
+  description = "Number of Availability Zones"
+  type        = number
+  default     = 3
+}
+
+# NAT Gateway Options
+variable "one_nat_gateway_per_az" {
+  description = "Create one NAT Gateway per AZ. Mutually exclusive with single_nat_gateway."
+  type        = bool
+  default     = false
+}
+
+variable "single_nat_gateway" {
+  description = "Use a single NAT Gateway for all private subnets (cheaper, but no AZ fault tolerance on egress). Mutually exclusive with one_nat_gateway_per_az."
+  type        = bool
+  default     = true
 
   validation {
-    condition     = var.zone_name == null || length(trimspace(var.zone_name)) > 0
-    error_message = "zone_name, when set, must be a non-empty DNS zone name."
+    condition     = !(var.single_nat_gateway && var.one_nat_gateway_per_az)
+    error_message = "single_nat_gateway and one_nat_gateway_per_az are mutually exclusive; set at most one to true."
   }
 }
 
-variable "vpc_id" {
-  description = "VPC ID the private zone is associated with."
-  type        = string
+# === VPC Endpoints ===
+# Override map for the endpoint catalogue in modules/vpc-endpoints/main.tf.
+# Unlisted keys fall back to their catalogue default, so this map only needs
+# the endpoints you want to differ from the defaults.
+# Defaults: s3, ecr_api, ecr_dkr, ssm, ssmmessages, logs = true;
+# everything else = false.
+# Example:
+#   vpc_endpoints = {
+#     sts             = true
+#     kms             = true
+#     secretsmanager  = true
+#     bedrock_runtime = true
+#     monitoring      = true
+#     sagemaker_api   = true
+#   }
+# Keys unavailable in ap-southeast-4 (will fail at apply if enabled):
+# sagemaker_featurestore_runtime, bedrock_agent, bedrock_agent_runtime,
+# bedrock_agentcore.
+variable "vpc_endpoints" {
+  description = "Per-endpoint enable/disable overrides for VPC endpoints. Keys must match entries in the module endpoint catalogue."
+  type        = map(bool)
+  default     = {}
 }
 
-variable "record_name" {
-  description = <<-EOT
-    Label (or full name) of the record a workload will create in this zone.
-    Used only to compute the fqdn output — this module does not create
-    records. Leave null if no workload needs a pre-computed name.
-  EOT
+variable "azs" {
+  description = "List of Availability Zones to use"
+  type        = list(string)
+  default     = ["ap-southeast-4a", "ap-southeast-4b", "ap-southeast-4c"]
+
+  validation {
+    condition     = length(var.azs) >= 1
+    error_message = "azs must contain at least one Availability Zone."
+  }
+}
+
+variable "public_subnets" {
+  description = "CIDR blocks for public subnets"
+  type        = list(string)
+  default     = ["10.0.1.0/24", "10.0.2.0/24", "10.0.3.0/24"]
+}
+
+variable "private_app_subnets" {
+  description = "CIDR blocks for application tier private subnets"
+  type        = list(string)
+  default     = ["10.0.11.0/24", "10.0.12.0/24", "10.0.13.0/24"]
+}
+
+variable "private_db_subnets" {
+  description = "CIDR blocks for database tier private subnets"
+  type        = list(string)
+  default     = ["10.0.21.0/24", "10.0.22.0/24", "10.0.23.0/24"]
+}
+
+variable "enable_nat_gateway" {
+  description = "Whether to create NAT Gateway(s)"
+  type        = bool
+  default     = true
+}
+
+variable "enable_database_subnets" {
+  description = "Whether to create database subnets and DB subnet group"
+  type        = bool
+  default     = false
+}
+
+variable "external_nat_ip_ids" {
+  description = "List of existing Elastic IP allocation IDs to reuse for NAT Gateway"
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition = (
+      !var.enable_nat_gateway
+      || length(var.external_nat_ip_ids) == 0
+      || length(var.external_nat_ip_ids) >= (var.single_nat_gateway ? 1 : length(var.azs))
+    )
+    error_message = "external_nat_ip_ids, if populated, must contain at least one allocation ID per NAT gateway (1 if single_nat_gateway is true, otherwise one per AZ)."
+  }
+}
+
+variable "vpc_flow_logs_retention_in_days" {
+  description = "Retention period for VPC Flow Logs in CloudWatch (in days)"
+  type        = number
+  default     = 30
+}
+
+variable "dockerhub_ecr_repository_prefix" {
   type        = string
-  default     = null
+  description = "The prefix for the pull-through cache rule (e.g., 'docker-hub')"
+  default     = "docker-hub"
+}
+
+variable "dockerhub_upstream_registry_url" {
+  type        = string
+  description = "The registry URL to cache (e.g., 'registry-1.docker.io' for Docker Hub)"
+  default     = "registry-1.docker.io"
+}
+
+variable "github_ecr_repository_prefix" {
+  type        = string
+  description = "The prefix for the pull-through cache rule (e.g., 'ghcr')"
+  default     = "ghcr"
+}
+
+variable "github_upstream_registry_url" {
+  type        = string
+  description = "The registry URL to cache (e.g., 'ghcr.io' for github)"
+  default     = "ghcr.io"
+}
+
+variable "ecr_public_ecr_repository_prefix" {
+  type        = string
+  description = "The prefix for the pull-through cache rule (e.g., 'ghcr')"
+  default     = "ecr-public"
+}
+
+variable "ecr_public_upstream_registry_url" {
+  type        = string
+  description = "The registry URL to cache (e.g., 'ghcr.io' for github)"
+  default     = "public.ecr.aws"
+}
+
+variable "dockerhub_username" {
+  type        = string
+  description = "Docker Hub username for the ECR cache"
+}
+
+variable "dockerhub_password" {
+  type        = string
+  description = "Docker Hub Personal Access Token (PAT) or password"
+  sensitive   = true
+}
+
+variable "github_username" {
+  type        = string
+  description = "Github username for the ECR cache"
+}
+
+variable "github_password" {
+  type        = string
+  description = "Github Personal Access Token (PAT) or password"
+  sensitive   = true
+}
+
+# Optional: Helper to compute AZs from az_count (if you prefer to keep using az_count)
+variable "use_az_count" {
+  description = "If true, generate AZs based on az_count instead of using var.azs"
+  type        = bool
+  default     = false
+}
+
+variable "asg_desired_capacity" {
+  type    = number
+  default = 1
+}
+
+variable "asg_instance_types" {
+  type        = list(string)
+  description = "Ordered list of instance types for the ASG to use. First entry is prioritized."
+  default     = ["c8g.xlarge", "c6g.xlarge", "m6g.xlarge"]
+}
+
+variable "use_spot" {
+  type    = bool
+  default = true
+}
+
+variable "llm_model" {
+  description = "The llm model to pull during instance startup"
+  type        = string
+  default     = "qwen2.5-coder:7b"
+}
+variable "llm_framework" {
+  description = "LLM backend to use: 'ollama' or 'vllm'"
+  type        = string
+  default     = "ollama"
+
+  validation {
+    condition     = contains(["ollama", "vllm"], lower(var.llm_framework))
+    error_message = "llm_framework must be either 'ollama' or 'vllm'."
+  }
+}
+variable "openclaw_temperature" {
+  description = "Temperature setting for OpenClaw responses"
+  type        = number
+  default     = 0.2
+}
+
+variable "openclaw_max_tokens" {
+  description = "Maximum tokens for OpenClaw responses"
+  type        = number
+  default     = 2048
+}
+
+variable "ami_name_filter" {
+  type        = string
+  description = "The name filter regex used to find the base AMI image."
+  default     = "al2023-ami-2023.*-kernel-6.18-arm64"
+}
+
+variable "ami_architecture" {
+  type        = string
+  description = "The target CPU architecture filter for the AMI image (arm64 or x86_64)."
+  default     = "arm64"
+}
+
+variable "os_volume_size" {
+  type        = number
+  description = "The size of the os volume in GB."
+  default     = 40
+}
+
+variable "model_volume_size" {
+  type        = number
+  description = "The size of the dedicated models volume in GB."
+  default     = 40
+}
+
+variable "model_volume_iops" {
+  type        = number
+  description = "Baseline IOPS for the gp3 volume. AWS includes 3000 free."
+  default     = 12000
+}
+
+variable "model_volume_throughput" {
+  type        = number
+  description = "Throughput in MiB/s for the gp3 volume. AWS includes 125 free."
+  default     = 500
+}
+variable "vllm_quantization" {
+  type        = string
+  description = "quantization setting for the model. Note the awq is 4-bit, and is the most poplar setting"
+  default     = ""
+}
+
+variable "vllm_dtype" {
+  type        = string
+  description = "numerical precision used for model weights and computations."
+  default     = "float16"
+}
+
+variable "vllm_kv_cache_dtype" {
+  type        = string
+  description = "the precision of the KV cache (the memory that stores attention keys and values during generation). This can significantly impact VRAM usage and generation speed."
+  default     = "auto"
+}
+
+variable "vllm_enforce_eager" {
+  type        = bool
+  description = "Disables CUDA Graphs (which vLLM uses by default for higher throughput)."
+  default     = false
+}
+
+variable "tensor_parallel_override" {
+  type        = string
+  description = "Override value for neuron tensor process.  This is used to override the autodetected setting on a larger instance when the model is to be compliled for running on a smaller instance"
+  default     = "none"
+}
+
+variable "dns_name" {
+   description = "host name for the DNS record"
+   type        = string
+   default     = null
+}
+
+variable "zone_name" {
+    description = "zone name for the llm endpoint"
+    type        = string
+    default     = null
 }
 
 variable "tags" {
-  description = "Common tags"
+  description = "Common tags to apply to all resources"
   type        = map(string)
   default     = {}
 }
