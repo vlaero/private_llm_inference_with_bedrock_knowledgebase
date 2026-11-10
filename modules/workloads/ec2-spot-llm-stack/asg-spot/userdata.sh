@@ -355,7 +355,7 @@ for i in $(seq 1 "$MAX_WAIT"); do
     HTTP_CODE=$(curl \
         -s \
         -o /dev/null \
-        -w "%{http_code}" \
+        -w "%%{http_code}" \
         --max-time 5 \
         http://localhost:11434/api/version || echo "000")
 
