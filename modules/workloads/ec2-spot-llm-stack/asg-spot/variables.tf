@@ -46,9 +46,33 @@ variable "max_size" {
   default     = 2
 }
 
+variable "use_spot" {
+  description = "Whether the ASG should use Spot capacity. Declared for forward compatibility: the ASG's mixed_instances_policy currently always requests Spot (spot_allocation_strategy = price-capacity-optimized). Set to false once the ASG block conditionally omits mixed_instances_policy."
+  type        = bool
+  default     = true
+}
+
 variable "backup_bucket_name" {
   description = "Name of the S3 bucket for state backups"
   type        = string
+}
+
+variable "fqdn" {
+  description = "Fully-qualified DNS name forwarded to userdata for A-record creation. Null when no private DNS zone is configured; userdata must tolerate null."
+  type        = string
+  default     = null
+}
+
+variable "route53_zone_arn" {
+  description = "ARN of the private hosted zone, forwarded to userdata for A-record creation. Null when no private DNS zone is configured."
+  type        = string
+  default     = null
+}
+
+variable "route53_zone_id" {
+  description = "ID of the private hosted zone, forwarded to userdata for A-record creation. Null when no private DNS zone is configured."
+  type        = string
+  default     = null
 }
 
 variable "key_name" {
@@ -146,6 +170,12 @@ variable "vllm_enforce_eager" {
   type        = bool
   description = "Disables CUDA Graphs (which vLLM uses by default for higher throughput)."
   default     = false
+}
+
+variable "tensor_parallel_override" {
+  type        = string
+  description = "Override value for neuron tensor process. Used to override the autodetected setting on a larger instance when the model is to be compiled for running on a smaller instance."
+  default     = "none"
 }
 
 variable "dockerhub_ecr_repository_prefix" {

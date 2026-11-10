@@ -14,7 +14,7 @@ locals {
     (var.llm_framework == "vllm") ? "userdata-vllm.sh" :
     "userdata.sh"  # fallback
   )
-  
+
   userdata_vars = {
     s3_bucket             = var.backup_bucket_name
     model_cache_bucket    = aws_s3_bucket.model_cache.id
@@ -35,6 +35,12 @@ locals {
     vllm_dtype            = var.vllm_dtype
     vllm_kv_cache_dtype   = var.vllm_kv_cache_dtype
     vllm_enforce_eager    = var.vllm_enforce_eager
+    # # neuron tensor parallel (used by userdata-vllm-neuron.sh)
+    tensor_parallel_override = var.tensor_parallel_override
+    # # private DNS record creation (used by workload userdata)
+    fqdn                  = var.fqdn
+    route53_zone_arn      = var.route53_zone_arn
+    route53_zone_id       = var.route53_zone_id
   }
 }
 
