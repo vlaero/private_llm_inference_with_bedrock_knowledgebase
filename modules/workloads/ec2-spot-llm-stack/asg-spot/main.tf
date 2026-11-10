@@ -1,0 +1,356 @@
+# Get current AWS Account ID and Region
+data "aws_caller_identity" "current" {}
+data "aws_region" "current" {}
+
+# =============================================
+# Local value to choose correct userdata file
+# =============================================
+locals {
+  #  userdata_file = var.llm_framework == "vllm" ? "userdata-vllm.sh" : "userdata.sh"
+  # Choose userdata script based on framework + instance type
+  userdata_file = (
+    var.llm_framework == "ollama" ? "userdata.sh" :
+    (var.llm_framework == "vllm" && startswith(var.asg_instance_types[0], "inf2.")) ? "userdata-vllm-neuron.sh" :
+    (var.llm_framework == "vllm") ? "userdata-vllm.sh" :
+    "userdata.sh"  # fallback
+  )
+  
+  userdata_vars = {
+    s3_bucket             = var.backup_bucket_name
+    model_cache_bucket    = aws_s3_bucket.model_cache.id
+    llm_model             = var.llm_model
+    llm_framework         = var.llm_framework
+    name_prefix           = "${var.project}-${var.environment}-"
+    openclaw_temperature  = var.openclaw_temperature
+    openclaw_max_tokens   = var.openclaw_max_tokens
+    dockerhub_ecr_url     = var.dockerhub_ecr_repository_url
+    github_ecr_url        = var.github_ecr_repository_url
+    ecr_public_ecr_url    = var.ecr_public_ecr_repository_url
+    # variables for volume identification
+    model_volume_size     = var.model_volume_size
+    model_volume_iops     = var.model_volume_iops
+    model_volume_throughput = var.model_volume_throughput
+    # # vllm specific vars
+    vllm_quantization     = var.vllm_quantization
+    vllm_dtype            = var.vllm_dtype
+    vllm_kv_cache_dtype   = var.vllm_kv_cache_dtype
+    vllm_enforce_eager    = var.vllm_enforce_eager
+  }
+}
+
+# =============================================
+# S3 Bucket for UserData Scripts
+# =============================================
+resource "aws_s3_bucket" "userdata" {
+  bucket = "${var.project}-${var.environment}-userdata-${var.aws_region}-${data.aws_caller_identity.current.account_id}"
+  tags   = var.tags
+}
+
+resource "aws_s3_bucket_public_access_block" "userdata" {
+  bucket = aws_s3_bucket.userdata.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_versioning" "userdata" {
+  bucket = aws_s3_bucket.userdata.id
+  versioning_configuration { status = "Enabled" }
+}
+
+# =============================================
+# S3 Bucket for Model Download Cache
+# =============================================
+resource "aws_s3_bucket" "model_cache" {
+  bucket = "${var.project}-${var.environment}-model-cache-${var.aws_region}-${data.aws_caller_identity.current.account_id}"
+
+  tags = merge(var.tags, {
+    Purpose = "HuggingFace / vLLM Model Cache"
+  })
+}
+
+resource "aws_s3_bucket_public_access_block" "model_cache" {
+  bucket = aws_s3_bucket.model_cache.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_versioning" "model_cache" {
+  bucket = aws_s3_bucket.model_cache.id
+  versioning_configuration { status = "Enabled" }
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "model_cache" {
+  bucket = aws_s3_bucket.model_cache.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+
+  # Suppress permanent diff caused by AWS provider
+  lifecycle {
+    ignore_changes = [rule]
+  }
+}
+
+# =============================================
+# Upload Templated UserData Scripts to S3
+# =============================================
+resource "aws_s3_object" "userdata_sh" {
+  bucket  = aws_s3_bucket.userdata.id
+  key     = "userdata.sh"
+  content = templatefile("${path.module}/userdata.sh", local.userdata_vars)
+  etag    = sha1(jsonencode(local.userdata_vars))
+}
+
+resource "aws_s3_object" "userdata_vllm" {
+  bucket  = aws_s3_bucket.userdata.id
+  key     = "userdata-vllm.sh"
+  content = templatefile("${path.module}/userdata-vllm.sh", local.userdata_vars)
+  etag    = sha1(jsonencode(local.userdata_vars))
+}
+
+resource "aws_s3_object" "userdata_vllm_neuron" {
+  bucket  = aws_s3_bucket.userdata.id
+  key     = "userdata-vllm-neuron.sh"
+  content = templatefile("${path.module}/userdata-vllm-neuron.sh", local.userdata_vars)
+  etag    = sha1(jsonencode(local.userdata_vars))
+}
+
+# =============================================
+# IAM Role for EC2 Spot Instances
+# =============================================
+resource "aws_iam_role" "spot" {
+  name = "${var.project}-${var.environment}-${var.aws_region}-spot-role"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Action = "sts:AssumeRole"
+      Effect = "Allow"
+      Principal = { Service = "ec2.amazonaws.com" }
+    }]
+  })
+
+  tags = var.tags
+}
+
+# S3 Backup Policy
+resource "aws_iam_role_policy" "s3_backup" {
+  name = "${var.project}-${var.environment}-s3-backup"
+  role = aws_iam_role.spot.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Action = ["s3:ListBucket", "s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+      Resource = [
+        "arn:aws:s3:::${var.backup_bucket_name}",
+        "arn:aws:s3:::${var.backup_bucket_name}/*"
+      ]
+    }]
+  })
+}
+
+# Model Cache Bucket Access Policy
+resource "aws_iam_role_policy" "model_cache_access" {
+  name = "${var.project}-${var.environment}-model-cache-access"
+  role = aws_iam_role.spot.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Action = [
+        "s3:ListBucket",
+        "s3:GetObject",
+        "s3:PutObject",
+        "s3:DeleteObject"
+      ]
+      Resource = [
+        aws_s3_bucket.model_cache.arn,
+        "${aws_s3_bucket.model_cache.arn}/*"
+      ]
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "ebs_modify" {
+  name = "${var.project}-${var.environment}-ebs-modify"
+  role = aws_iam_role.spot.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "ec2:DescribeInstances",
+          "ec2:DescribeVolumes",
+          "ec2:ModifyVolume"
+        ]
+        Resource = "*"
+      }
+    ]
+  })
+}
+
+# UserData S3 Read Policy
+resource "aws_iam_role_policy" "userdata_s3_read" {
+  name = "${var.project}-${var.environment}-userdata-s3-read"
+  role = aws_iam_role.spot.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Action = ["s3:GetObject"]
+      Resource = ["${aws_s3_bucket.userdata.arn}/*"]
+    }]
+  })
+}
+
+# ECR Pull Through Policy
+resource "aws_iam_role_policy" "asg_ecr_pull_through" {
+  name = "asg-ecr-pull-through-policy"
+  role = aws_iam_role.spot.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid = "ECRAuthToken"
+        Effect = "Allow"
+        Action = "ecr:GetAuthorizationToken"
+        Resource = "*"
+      },
+      {
+        Sid = "ECRPullAndCachePermissions"
+        Effect = "Allow"
+        Action = [
+          "ecr:BatchGetImage",
+          "ecr:GetDownloadUrlForLayer",
+          "ecr:BatchImportUpstreamImage",
+          "ecr:CreateRepository"
+        ]
+        Resource = "arn:aws:ecr:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:repository/*"
+      }
+    ]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "ssm_core" {
+  role       = aws_iam_role.spot.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+
+resource "aws_iam_instance_profile" "spot" {
+  name = "${var.project}-${var.environment}-${var.aws_region}-spot-profile"
+  role = aws_iam_role.spot.name
+}
+
+# =============================================
+# Launch Template
+# =============================================
+resource "aws_launch_template" "spot" {
+  name_prefix = "${var.project}-${var.environment}-"
+  image_id    = data.aws_ami.amazon_linux_2023.id
+  key_name    = var.key_name
+
+  iam_instance_profile { name = aws_iam_instance_profile.spot.name }
+
+  network_interfaces {
+    associate_public_ip_address = false
+    security_groups             = [var.security_group_id]
+  }
+
+  block_device_mappings {
+    device_name = "/dev/xvda"
+    ebs {
+      volume_size           = var.os_volume_size
+      volume_type           = "gp3"
+      delete_on_termination = true
+    }
+  }
+
+  block_device_mappings {
+    device_name = "/dev/sdf"
+    ebs {
+      volume_size           = var.model_volume_size
+      volume_type           = "gp3"
+      iops                  = var.model_volume_iops
+      throughput            = var.model_volume_throughput
+      delete_on_termination = true
+      encrypted             = true
+    }
+  }
+
+  user_data = base64encode(templatefile(
+    "${path.module}/bootstrap-userdata.sh",
+    {
+      userdata_bucket     = aws_s3_bucket.userdata.id
+      userdata_script_key = local.userdata_file
+      region              = data.aws_region.current.region
+    }
+  ))
+
+  metadata_options {
+    http_tokens               = "required"
+    http_endpoint             = "enabled"
+    http_put_response_hop_limit = 2
+    instance_metadata_tags    = "enabled"
+  }
+
+  tags = merge(var.tags, {
+    Name = "${var.project}-${var.environment}-spot"
+  })
+
+  lifecycle { create_before_destroy = true }
+}
+
+# =============================================
+# Auto Scaling Group
+# =============================================
+resource "aws_autoscaling_group" "spot" {
+  name                = "${var.project}-${var.environment}-spot-asg"
+  vpc_zone_identifier = var.subnet_ids
+  min_size            = var.min_size
+  max_size            = var.max_size
+  desired_capacity    = var.desired_capacity
+
+  mixed_instances_policy {
+    launch_template {
+      launch_template_specification {
+        launch_template_id = aws_launch_template.spot.id
+        version            = aws_launch_template.spot.latest_version
+      }
+      dynamic "override" {
+        for_each = var.asg_instance_types
+        content {
+          instance_type = override.value
+        }
+      }
+    }
+    instances_distribution {
+      spot_allocation_strategy = "price-capacity-optimized"
+    }
+  }
+
+  capacity_rebalance = true
+
+  tag {
+    key                 = "Name"
+    value               = "${var.project}-${var.environment}-spot"
+    propagate_at_launch = true
+  }
+
+  lifecycle {
+    ignore_changes = [desired_capacity]
+  }
+}
