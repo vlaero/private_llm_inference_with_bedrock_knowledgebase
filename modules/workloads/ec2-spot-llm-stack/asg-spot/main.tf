@@ -392,7 +392,9 @@ resource "aws_autoscaling_group" "spot" {
       }
     }
     instances_distribution {
-      spot_allocation_strategy = "price-capacity-optimized"
+      on_demand_base_capacity = 0
+      on_demand_percentage_above_base_capacity = var.use_spot ? 0 : 100
+      spot_allocation_strategy = var.use_spot ? "price-capacity-optimized" : null
     }
   }
 
