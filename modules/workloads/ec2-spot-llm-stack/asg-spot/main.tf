@@ -250,7 +250,21 @@ resource "aws_iam_role_policy" "asg_ecr_pull_through" {
   })
 }
 
+# Route53 A-record update policy.
+#
+# Gated on route53_zone_arn being non-null: when root has no private DNS
+# zone configured, module.dns returns null for zone_arn, and a policy with
+# Resource = null fails IAM validation at apply time. Not creating the
+# policy in that configuration is the right behaviour — there is no zone to
+# update.
+#
+# ChangeResourceRecordSets and GetHostedZone are scoped to the zone ARN.
+# GetChange is granted on * because change IDs (/change/C...) are not
+# hosted-zone ARNs; it's needed for any script that waits for INSYNC after
+# writing a record.
 resource "aws_iam_role_policy" "route53_update" {
+  count = var.route53_zone_arn == null ? 0 : 1
+
   name = "${var.project}-${var.environment}-route53-update"
   role = aws_iam_role.spot.id
 
@@ -258,11 +272,28 @@ resource "aws_iam_role_policy" "route53_update" {
     Version = "2012-10-17"
     Statement = [
       {
+        Sid    = "ChangeRecordsInZone"
         Effect = "Allow"
         Action = [
           "route53:ChangeResourceRecordSets"
         ]
         Resource = var.route53_zone_arn
+      },
+      {
+        Sid    = "ReadZone"
+        Effect = "Allow"
+        Action = [
+          "route53:GetHostedZone"
+        ]
+        Resource = var.route53_zone_arn
+      },
+      {
+        Sid    = "ReadChangeStatus"
+        Effect = "Allow"
+        Action = [
+          "route53:GetChange"
+        ]
+        Resource = "*"
       }
     ]
   })

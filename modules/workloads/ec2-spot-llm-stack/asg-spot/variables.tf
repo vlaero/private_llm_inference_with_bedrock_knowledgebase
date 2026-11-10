@@ -64,7 +64,7 @@ variable "fqdn" {
 }
 
 variable "route53_zone_arn" {
-  description = "ARN of the private hosted zone, forwarded to userdata for A-record creation. Null when no private DNS zone is configured."
+  description = "ARN of the private hosted zone. Scopes route53:ChangeResourceRecordSets and route53:GetHostedZone for the instance role. Null when no private DNS zone is configured, in which case the route53_update policy is not created and userdata is not expected to update DNS."
   type        = string
   default     = null
 }
@@ -204,13 +204,13 @@ variable "github_upstream_registry_url" {
 
 variable "ecr_public_ecr_repository_prefix" {
   type        = string
-  description = "The prefix for the pull-through cache rule (e.g., 'ghcr')"
+  description = "The prefix for the pull-through cache rule (e.g., 'ecr-public')"
   default     = "ecr-public"
 }
 
 variable "ecr_public_upstream_registry_url" {
   type        = string
-  description = "The registry URL to cache (e.g., 'ghcr.io' for github)"
+  description = "The registry URL to cache (e.g., 'public.ecr.aws' for ECR Public)"
   default     = "public.ecr.aws"
 }
 
