@@ -250,6 +250,24 @@ resource "aws_iam_role_policy" "asg_ecr_pull_through" {
   })
 }
 
+resource "aws_iam_role_policy" "route53_update" {
+  name = "${var.project}-${var.environment}-route53-update"
+  role = aws_iam_role.spot.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "route53:ChangeResourceRecordSets"
+        ]
+        Resource = var.route53_zone_arn
+      }
+    ]
+  })
+}
+
 resource "aws_iam_role_policy_attachment" "ssm_core" {
   role       = aws_iam_role.spot.name
   policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
