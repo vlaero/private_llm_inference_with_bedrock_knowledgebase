@@ -17,7 +17,3 @@ output "alb_security_group_id" {
 output "app_security_group_id" {
   value = module.security_groups.sg_app.security_group_id
 }
-
-output "db_security_group_id" {
-  value = module.security_groups.sg_db.security_group_id
-}
