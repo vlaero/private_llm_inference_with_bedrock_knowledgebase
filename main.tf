@@ -26,13 +26,33 @@ module "vpc" {
 }
 
 module "security_groups" {
-  source = "./modules/security-groups"
+  source = "./modules/workloads/ec2-spot-llm-stack/security-groups"
 
   llm_framework = var.llm_framework
   project       = var.project
   environment   = var.environment
   vpc_id        = module.vpc.vpc_id
   tags          = var.tags
+}
+
+# Platform-owned endpoint SG. Any workload that needs to reach S3 / ECR /
+# Secrets Manager through the interface endpoints registers its security
+# group in source_security_group_ids below.
+module "vpc_endpoints_sg" {
+  source = "./modules/platform/vpc-endpoints-sg"
+
+  project     = var.project
+  environment = var.environment
+  vpc_id      = module.vpc.vpc_id
+
+  # Each workload that must use the VPC endpoints adds its SG id here.
+  # When the database workload module exists, append:
+  #   module.rds.security_group_id
+  source_security_group_ids = [
+    module.security_groups.sg_app.security_group_id,
+  ]
+
+  tags = var.tags
 }
 
 module "vpc_endpoints" {
@@ -43,8 +63,7 @@ module "vpc_endpoints" {
   vpc_id                  = module.vpc.vpc_id
   private_subnets         = module.vpc.private_subnets
   private_route_table_ids = module.vpc.private_route_table_ids
-  #  sg_app_id               = module.security_groups.sg_app.security_group_id # ← Important
-  sg_endpoint_id          = module.security_groups.sg_vpc_endpoints.security_group_id
+  sg_endpoint_id          = module.vpc_endpoints_sg.security_group_id
 
   # Single override map; unlisted endpoints fall back to their catalogue
   # defaults. See modules/vpc-endpoints/main.tf for the full key list.
@@ -63,7 +82,7 @@ module "backup_bucket" {
 }
 
 module "asg_spot" {
-  source = "./modules/asg-spot"
+  source = "./modules/workloads/ec2-spot-llm-stack/asg-spot"
 
   project           = var.project
   environment       = var.environment
@@ -118,8 +137,10 @@ module "ecr_cache" {
   tags = var.tags
 }
 
+# Private hosted zone only. The A record itself is created by the instance
+# userdata in ec2-spot-llm-stack, using the fqdn output below.
 module "dns" {
-  source = "./modules/private-dns"
+  source = "./modules/platform/private-dns-zone"
 
   zone_name   = var.zone_name
   record_name = var.dns_name
