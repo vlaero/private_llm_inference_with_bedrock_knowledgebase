@@ -1,27 +1,27 @@
-variable "project" {
-  description = "Project name"
+variable "zone_name" {
+  description = "Name of the private hosted zone, e.g. 'internal.example'."
   type        = string
-}
+  default     = null
 
-variable "environment" {
-  description = "Environment name"
-  type        = string
+  validation {
+    condition     = var.zone_name == null || length(trimspace(var.zone_name)) > 0
+    error_message = "zone_name, when set, must be a non-empty DNS zone name."
+  }
 }
 
 variable "vpc_id" {
-  description = "VPC ID"
+  description = "VPC ID the private zone is associated with."
   type        = string
 }
 
-variable "llm_framework" {
-  description = "Inference framework running on the app-tier instances. Determines the port used for both ALB ingress and ALB->app traffic: 'ollama' (11434) or 'vllm' (8000). The Inferentia2/Neuron path uses vLLM and therefore the same port as 'vllm'."
+variable "record_name" {
+  description = <<-EOT
+    Label (or full name) of the record a workload will create in this zone.
+    Used only to compute the fqdn output — this module does not create
+    records. Leave null if no workload needs a pre-computed name.
+  EOT
   type        = string
-  default     = "ollama"
-
-  validation {
-    condition     = contains(["ollama", "vllm"], lower(var.llm_framework))
-    error_message = "llm_framework must be either 'ollama' or 'vllm'."
-  }
+  default     = null
 }
 
 variable "tags" {
