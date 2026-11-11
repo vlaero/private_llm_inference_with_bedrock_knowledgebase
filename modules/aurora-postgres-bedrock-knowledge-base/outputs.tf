@@ -22,3 +22,8 @@ output "security_group_id" {
   description = "ID of the database security group"
   value       = aws_security_group.rag_db_sg.id
 }
+
+output "vector_dimension" {
+  description = "Width of the bedrock_integration.bedrock_kb.vector column, resolved from var.vector_dimension or the embedding model's default. Any ingest job must send vectors of exactly this many dimensions."
+  value       = local.vector_dimension
+}
