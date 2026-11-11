@@ -60,8 +60,8 @@ variable "max_capacity" {
 
 variable "engine_version" {
   type        = string
-  description = "PostgreSQL engine version for the Aurora cluster. Must remain a string: as a number, a minor version such as 15.10 would be silently coerced to 15.1."
-  default     = "15.4"
+  description = "PostgreSQL engine version for the Aurora cluster. Must remain a string: as a number, a minor version such as 15.10 would be silently coerced to 15.1. Available versions are region-specific — this default is confirmed present in ap-southeast-4; verify for other regions with: aws rds describe-db-engine-versions --engine aurora-postgresql --region <region>"
+  default     = "18.6"
 }
 
 # --- Bedrock Configuration Variable ---

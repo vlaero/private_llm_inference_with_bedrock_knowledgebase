@@ -336,9 +336,9 @@ variable "aurora_postgres_max_acus" {
 }
 
 variable "aurora_postgres_engine_ver" {
-  description = "Aurora PostgreSQL engine version, e.g. \"15.4\". Must be a string: as a number, a minor version such as 15.10 would be silently coerced to 15.1. Verify valid values with: aws rds describe-db-engine-versions --engine aurora-postgresql"
+  description = "Aurora PostgreSQL engine version, e.g. \"18.6\". Must be a string: as a number, a minor version such as 15.10 would be silently coerced to 15.1. Available versions are region-specific — in ap-southeast-4 the 15.x track runs 15.10, 15.12, 15.13, 15.14, 15.15, 15.17, 15.18, 15.19 and does NOT include 15.4. Verify with: aws rds describe-db-engine-versions --engine aurora-postgresql --region <region>"
   type        = string
-  default     = "15.4"
+  default     = "18.6"
 }
 
 variable "embedding_model_id" {
