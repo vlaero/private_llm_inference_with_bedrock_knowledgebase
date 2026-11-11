@@ -46,7 +46,7 @@ module "sg_alb" {
 # groups as sources without depending on this stack.
 module "sg_app" {
   source  = "terraform-aws-modules/security-group/aws"
-   version = "5.3.0"
+  version = "5.3.0"
 
   name        = "${var.project}-${var.environment}-app-sg"
   description = "Security group for application tier"

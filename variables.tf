@@ -309,30 +309,42 @@ variable "zone_name" {
 }
 
 # === used by Aurora Postgres Bedrock Knowledge Base module ==
-# 'enable_database_subnets' variable above should be set to 'true' if wanting to create a resource using this module
+# This module is wired to the private app subnets (module.vpc.private_subnets),
+# so 'enable_database_subnets' is NOT required for it. That variable only
+# controls the dedicated database subnets in modules/vpc.
 
 variable "aurora_postgres_min_acus" {
-    description = "Minimum ACUs for Aurora Postgres resource"
-    type        = number
-    default     = 0.5
+  description = "Minimum ACUs for the Aurora Serverless v2 cluster"
+  type        = number
+  default     = 0.5
+
+  validation {
+    condition     = var.aurora_postgres_min_acus >= 0.5
+    error_message = "aurora_postgres_min_acus must be at least 0.5 ACU, the Aurora Serverless v2 minimum."
+  }
 }
 
 variable "aurora_postgres_max_acus" {
-    description = "Maximum ACUs for Aurora Postgres resource"
-    type        = number
-    default     = 2
+  description = "Maximum ACUs for the Aurora Serverless v2 cluster"
+  type        = number
+  default     = 2
+
+  validation {
+    condition     = var.aurora_postgres_max_acus >= var.aurora_postgres_min_acus
+    error_message = "aurora_postgres_max_acus must be greater than or equal to aurora_postgres_min_acus."
+  }
 }
 
 variable "aurora_postgres_engine_ver" {
-    description = "Aurora PostgreSQL database version"
-    type        = number
-    default     = 18.6
+  description = "Aurora PostgreSQL engine version, e.g. \"15.4\". Must be a string: as a number, a minor version such as 15.10 would be silently coerced to 15.1. Verify valid values with: aws rds describe-db-engine-versions --engine aurora-postgresql"
+  type        = string
+  default     = "15.4"
 }
 
 variable "embedding_model_id" {
-    description = "Embedding model id to use for generating embeddings for the RAG database"
-    type        = string
-    default     = "amazon.titan-embed-text-v2:0"
+  description = "Embedding model id to use for generating embeddings for the RAG database"
+  type        = string
+  default     = "amazon.titan-embed-text-v2:0"
 }
 
 variable "tags" {

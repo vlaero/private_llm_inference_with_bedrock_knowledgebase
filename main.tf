@@ -153,21 +153,38 @@ module "dns" {
   tags = var.tags
 }
 
-module "aurora-postgres-bedrock-knowledge-base" {
-  source = ".modules/aurora-postgres-bedrock-knowledge-base"
+# RAG database + Bedrock Knowledge Base.
+#
+# Wired to the private app subnets, so 'enable_database_subnets' is NOT
+# required for this module; that variable only controls the dedicated
+# database subnets in modules/vpc.
+#
+# The subnet list must span at least two AZs for aws_db_subnet_group to
+# succeed. The az_count >= 2 guard in modules/vpc only covers the case where
+# enable_database_subnets is true, so this module relies on the defaults.
+module "aurora_postgres_bedrock_knowledge_base" {
+  source = "./modules/aurora-postgres-bedrock-knowledge-base"
 
   aws_region              = var.aws_region
   environment             = var.environment
-  vpc_id        = module.vpc.vpc_id
-  subnet_ids        = module.vpc.private_subnets
+  vpc_id                  = module.vpc.vpc_id
+  subnet_ids              = module.vpc.private_subnets
   min_capacity            = var.aurora_postgres_min_acus
   max_capacity            = var.aurora_postgres_max_acus
-  engine_version           = var.aurora_postgres_engine_ver
-  embedding_model_id       = var.embedding_model_id
-  #  allowed_security_group_ids = var.allowed_security_group_ids
+  engine_version          = var.aurora_postgres_engine_ver
+  embedding_model_id      = var.embedding_model_id
+
+  # Without at least one source the RAG security group ends up with no
+  # ingress rules at all. The LLM app tier is the only in-VPC consumer, so
+  # allow it on 5432. Bedrock itself reaches the cluster through the RDS Data
+  # API (enable_http_endpoint) and does not depend on this rule.
+  allowed_security_group_ids = [
+    module.security_groups.sg_app.security_group_id,
+  ]
+
   #  allowed_cidr_blocks = var.allowed_cidr_blocks
-  #  database_name = var.database_name
-  #  master_username = var.master_username
+  #  database_name       = var.database_name
+  #  master_username     = var.master_username
 
   tags = var.tags
 }
