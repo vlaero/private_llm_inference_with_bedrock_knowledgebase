@@ -21,6 +21,8 @@ resource "aws_iam_role" "bedrock_execution" {
       }
     ]
   })
+
+  tags = var.tags
 }
 
 resource "aws_iam_role_policy" "bedrock_execution_policy" {
@@ -61,6 +63,8 @@ resource "aws_iam_role" "bedrock_rds_connection" {
       }
     ]
   })
+
+  tags = var.tags
 }
 
 resource "aws_iam_role_policy" "bedrock_rds_connection_policy" {
@@ -104,7 +108,7 @@ resource "aws_db_subnet_group" "rag_subnet_group" {
   name       = "${var.environment}-rag-subnet-group"
   subnet_ids = var.subnet_ids
 
-  tags = { Name = "${var.environment}-rag-db-subnet-group" }
+  tags = merge(var.tags, { Name = "${var.environment}-rag-db-subnet-group" })
 }
 
 resource "aws_security_group" "rag_db_sg" {
@@ -119,7 +123,7 @@ resource "aws_security_group" "rag_db_sg" {
     cidr_blocks = ["0.0.0.0/0"]
   }
 
-  tags = { Name = "${var.environment}-rag-db-sg" }
+  tags = merge(var.tags, { Name = "${var.environment}-rag-db-sg" })
 }
 
 resource "aws_security_group_rule" "allow_app_sgs" {
@@ -161,6 +165,8 @@ resource "aws_rds_cluster" "rag_db" {
     min_capacity = var.min_capacity
     max_capacity = var.max_capacity
   }
+
+  tags = merge(var.tags, { Name = "${var.environment}-rag-cluster" })
 }
 
 resource "aws_rds_cluster_instance" "rag_instance" {
@@ -168,18 +174,33 @@ resource "aws_rds_cluster_instance" "rag_instance" {
   cluster_identifier = aws_rds_cluster.rag_db.id
   instance_class     = "db.serverless"
   engine             = aws_rds_cluster.rag_db.engine
-  engine_version     = aws_rds_cluster.rag_db.engine_version # Inherits version from the cluster safely
+  # Taken from the input variable rather than the cluster attribute: reading
+  # aws_rds_cluster.rag_db.engine_version is a computed value and is the
+  # documented cause of "Provider produced inconsistent final plan" during
+  # engine version upgrades.
+  engine_version = var.engine_version
+
+  tags = merge(var.tags, { Name = "${var.environment}-rag-instance" })
 }
 
 # --- AUTOMATED DATABASE SCHEMA INITIALIZATION ---
 
 resource "null_resource" "init_db_schema" {
   triggers = {
-    cluster_arn = aws_rds_cluster.rag_db.arn
+    cluster_arn   = aws_rds_cluster.rag_db.arn
+    database_name = var.database_name
   }
 
   provisioner "local-exec" {
+    # set -e is required: without it the shell returns the exit status of the
+    # last statement only, so a failed CREATE EXTENSION or CREATE TABLE is
+    # silently ignored as long as the final CREATE INDEX succeeds.
+    #
+    # Requires the AWS CLI on the machine running Terraform, with permission
+    # to call rds-data:ExecuteStatement against this cluster.
     command = <<EOF
+      set -e
+
       # Enable vector extension
       aws rds-data execute-statement \
         --resource-arn "${aws_rds_cluster.rag_db.arn}" \
@@ -248,7 +269,15 @@ resource "aws_bedrockagent_knowledge_base" "rag_kb" {
     }
   }
 
+  # The IAM policies must exist before creation, or Bedrock assumes the roles
+  # and fails with an authorisation error. They are on an independent branch
+  # of the graph — both reference the cluster for the secret ARN but nothing
+  # orders them ahead of this resource — so they are listed explicitly.
   depends_on = [
-    null_resource.init_db_schema
+    null_resource.init_db_schema,
+    aws_iam_role_policy.bedrock_execution_policy,
+    aws_iam_role_policy.bedrock_rds_connection_policy,
   ]
+
+  tags = var.tags
 }
