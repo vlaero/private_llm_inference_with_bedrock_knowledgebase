@@ -60,7 +60,7 @@ variable "max_capacity" {
 
 variable "engine_version" {
   type        = string
-  description = "PostgreSQL engine version for the Aurora cluster"
+  description = "PostgreSQL engine version for the Aurora cluster. Must remain a string: as a number, a minor version such as 15.10 would be silently coerced to 15.1."
   default     = "15.4"
 }
 
@@ -69,4 +69,10 @@ variable "embedding_model_id" {
   type        = string
   description = "Bedrock foundation model ID for embeddings (dynamically bound to aws_region)"
   default     = "amazon.titan-embed-text-v2:0"
+}
+
+variable "tags" {
+  type        = map(string)
+  description = "Common tags applied to every resource in this module"
+  default     = {}
 }
