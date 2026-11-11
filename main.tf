@@ -175,6 +175,12 @@ module "aurora_postgres_bedrock_knowledge_base" {
   engine_version          = var.aurora_postgres_engine_ver
   embedding_model_id      = var.embedding_model_id
 
+  # Vector width. Null means "the model's default", which is the safe path.
+  # An explicit value is validated against the model's supported dimensions
+  # at plan time; see modules/aurora-postgres-bedrock-knowledge-base/main.tf.
+  vector_dimension           = var.aurora_postgres_vector_dimension
+  embedding_model_dimensions = var.aurora_postgres_embedding_model_dimensions
+
   # Without at least one source the RAG security group ends up with no
   # ingress rules at all. The LLM app tier is the only in-VPC consumer, so
   # allow it on 5432. Bedrock itself reaches the cluster through the RDS Data

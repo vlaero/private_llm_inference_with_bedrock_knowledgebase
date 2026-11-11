@@ -1,3 +1,62 @@
+# --- VECTOR DIMENSION RESOLUTION ---
+
+locals {
+  # Dimensions each embedding model can emit, keyed by Bedrock model ID.
+  # Merged over any caller-supplied entries so a new model can be adopted
+  # without editing this file. The first entry of each list is treated as
+  # the model's default dimension.
+  #
+  # These are the dimensions the model emits when Bedrock Knowledge Bases
+  # invokes it. Titan Text Embeddings V2 can emit 512 or 256 instead of 1024,
+  # but only if the caller passes the `dimensions` parameter to InvokeModel —
+  # Knowledge Bases does not, so 1024 is what a KB-backed ingest produces.
+  embedding_model_dimensions = merge(
+    {
+      "amazon.titan-embed-text-v1"   = [1536]
+      "amazon.titan-embed-text-v2:0" = [1024, 512, 256]
+      "cohere.embed-english-v3"      = [1024]
+      "cohere.embed-multilingual-v3" = [1024]
+    },
+    var.embedding_model_dimensions,
+  )
+
+  allowed_dimensions = lookup(local.embedding_model_dimensions, var.embedding_model_id, [])
+
+  # An explicit var.vector_dimension wins; otherwise fall back to the model's
+  # default. Null here means the model is not in the catalogue at all, which
+  # the precondition below turns into a readable error.
+  vector_dimension = (
+    var.vector_dimension != null
+    ? var.vector_dimension
+    : try(local.allowed_dimensions[0], null)
+  )
+}
+
+# Fail at plan time rather than at ingest time. A dimension the model cannot
+# emit produces a column that accepts inserts from the schema step and then
+# rejects every vector the knowledge base sends it.
+resource "terraform_data" "validate_vector_dimension" {
+  input = local.vector_dimension
+
+  lifecycle {
+    precondition {
+      condition     = length(local.allowed_dimensions) > 0
+      error_message = "No dimension catalogue entry for embedding model '${var.embedding_model_id}'. Add one via var.embedding_model_dimensions, or set var.vector_dimension explicitly."
+    }
+
+    precondition {
+      condition     = local.vector_dimension == null || contains(local.allowed_dimensions, local.vector_dimension)
+      error_message = "vector_dimension ${coalesce(local.vector_dimension, 0)} is not supported by '${var.embedding_model_id}'. Supported: ${join(", ", [for d in local.allowed_dimensions : tostring(d)])}."
+    }
+
+    precondition {
+      condition     = local.vector_dimension == null || (local.vector_dimension > 0 && local.vector_dimension <= 2000)
+      error_message = "vector_dimension must be between 1 and 2000. The HNSW index created by this module cannot be built above 2000 dimensions, which is lower than the vector type's own 16000-dimension limit."
+    }
+  }
+}
+
+
 # --- IAM ROLES & POLICIES FOR BEDROCK ---
 
 # 1. Execution Role for Bedrock Knowledge Base (Model Access)
@@ -187,8 +246,9 @@ resource "aws_rds_cluster_instance" "rag_instance" {
 
 resource "null_resource" "init_db_schema" {
   triggers = {
-    cluster_arn   = aws_rds_cluster.rag_db.arn
-    database_name = var.database_name
+    cluster_arn      = aws_rds_cluster.rag_db.arn
+    database_name    = var.database_name
+    vector_dimension = local.vector_dimension
   }
 
   provisioner "local-exec" {
@@ -219,7 +279,19 @@ resource "null_resource" "init_db_schema" {
         --resource-arn "${aws_rds_cluster.rag_db.arn}" \
         --secret-arn "${aws_rds_cluster.rag_db.master_user_secret[0].secret_arn}" \
         --database "${var.database_name}" \
-        --sql "CREATE TABLE IF NOT EXISTS bedrock_integration.bedrock_kb (id UUID PRIMARY KEY, chunk TEXT NOT NULL, vector VECTOR(1024) NOT NULL, metadata JSONB);"
+        --sql "CREATE TABLE IF NOT EXISTS bedrock_integration.bedrock_kb (id UUID PRIMARY KEY, chunk TEXT NOT NULL, vector VECTOR(${local.vector_dimension}) NOT NULL, metadata JSONB);"
+
+      # Re-assert the column type. pgvector has no cast between different
+      # vector dimensions, so when the existing column already matches this
+      # is a no-op, and when it does not the statement raises instead of
+      # silently leaving the old dimension in place. An un-migrated
+      # vector_dimension change therefore fails here rather than surfacing
+      # later as a dimension-mismatch on every ingest.
+      aws rds-data execute-statement \
+        --resource-arn "${aws_rds_cluster.rag_db.arn}" \
+        --secret-arn "${aws_rds_cluster.rag_db.master_user_secret[0].secret_arn}" \
+        --database "${var.database_name}" \
+        --sql "ALTER TABLE bedrock_integration.bedrock_kb ALTER COLUMN vector TYPE vector(${local.vector_dimension});"
 
       # Create HNSW Vector Index & GIN Index for fast filtering
       aws rds-data execute-statement \
@@ -237,10 +309,9 @@ resource "null_resource" "init_db_schema" {
   }
 
   depends_on = [
-    aws_rds_cluster_instance.rag_instance
+    aws_rds_cluster_instance.rag_instance,
+    terraform_data.validate_vector_dimension,
   ]
-
-  triggers_replace = []
 }
 
 

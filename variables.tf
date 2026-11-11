@@ -347,6 +347,18 @@ variable "embedding_model_id" {
   default     = "amazon.titan-embed-text-v2:0"
 }
 
+variable "aurora_postgres_vector_dimension" {
+  description = "Number of dimensions in the knowledge base vector column. Null means the default for aurora_postgres_embedding_model_id. Must match what the embedding model actually emits; setting it lower than the model emits makes every ingest fail. Changing it on a populated table requires a manual migration — the schema step fails loudly rather than silently keeping the old dimension."
+  type        = number
+  default     = null
+}
+
+variable "aurora_postgres_embedding_model_dimensions" {
+  description = "Extra or overriding entries for the embedding model dimension catalogue in the Aurora knowledge base module. Entries are merged over the built-in list, so only supply models you want to add or replace. The first entry of each list is the model's default dimension."
+  type        = map(list(number))
+  default     = {}
+}
+
 variable "tags" {
   description = "Common tags to apply to all resources"
   type        = map(string)

@@ -72,8 +72,42 @@ variable "engine_version" {
 # --- Bedrock Configuration Variable ---
 variable "embedding_model_id" {
   type        = string
-  description = "Bedrock foundation model ID for embeddings (dynamically bound to aws_region)"
+  description = "Bedrock foundation model ID for embeddings (dynamically bound to aws_region). The model determines how many dimensions each stored vector has; see embedding_model_dimensions and vector_dimension."
   default     = "amazon.titan-embed-text-v2:0"
+}
+
+variable "embedding_model_dimensions" {
+  type        = map(list(number))
+  description = <<-EOT
+    Extra or overriding entries for the built-in embedding model dimension
+    catalogue in main.tf. Supply only the models you want to add or replace;
+    entries are merged over the built-in list, so the defaults for
+    amazon.titan-embed-text-v1, amazon.titan-embed-text-v2:0 and the Cohere
+    v3 models are unaffected. The first entry of each list is treated as the
+    model's default dimension.
+  EOT
+  default     = {}
+}
+
+variable "vector_dimension" {
+  type        = number
+  description = <<-EOT
+    Number of dimensions of the bedrock_integration.bedrock_kb.vector column.
+    Null means "use the default dimension for embedding_model_id".
+
+    This must equal the number of dimensions the embedding model actually
+    emits at ingest time. Bedrock Knowledge Bases derives that from the model,
+    not from this value, so setting it lower than the model emits makes every
+    ingestion job fail with a dimension mismatch. Reducing it is only safe if
+    the model itself can be told to emit fewer dimensions.
+
+    Changing this value on a table that already holds rows requires a manual
+    migration: pgvector has no cast between different vector dimensions. The
+    schema-initialisation step re-asserts the column type, so an un-migrated
+    change fails loudly rather than silently leaving the old dimension in
+    place.
+  EOT
+  default     = null
 }
 
 variable "tags" {
