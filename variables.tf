@@ -308,6 +308,33 @@ variable "zone_name" {
     default     = null
 }
 
+# === used by Aurora Postgres Bedrock Knowledge Base module ==
+# 'enable_database_subnets' variable above should be set to 'true' if wanting to create a resource using this module
+
+variable "aurora_postgres_min_acus" {
+    description = "Minimum ACUs for Aurora Postgres resource"
+    type        = number
+    default     = 0.5
+}
+
+variable "aurora_postgres_max_acus" {
+    description = "Maximum ACUs for Aurora Postgres resource"
+    type        = number
+    default     = 2
+}
+
+variable "aurora_postgres_engine_ver" {
+    description = "Aurora PostgreSQL database version"
+    type        = number
+    default     = 18.6
+}
+
+variable "embedding_model_id" {
+    description = "Embedding model id to use for generating embeddings for the RAG database"
+    type        = string
+    default     = "amazon.titan-embed-text-v2:0"
+}
+
 variable "tags" {
   description = "Common tags to apply to all resources"
   type        = map(string)

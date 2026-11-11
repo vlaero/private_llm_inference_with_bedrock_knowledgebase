@@ -152,3 +152,22 @@ module "dns" {
 
   tags = var.tags
 }
+
+module "aurora-postgres-bedrock-knowledge-base" {
+  source = ".modules/aurora-postgres-bedrock-knowledge-base"
+
+  aws_region              = var.aws_region
+  environment             = var.environment
+  vpc_id        = module.vpc.vpc_id
+  subnet_ids        = module.vpc.private_subnets
+  min_capacity            = var.aurora_postgres_min_acus
+  max_capacity            = var.aurora_postgres_max_acus
+  engine_version           = var.aurora_postgres_engine_ver
+  embedding_model_id       = var.embedding_model_id
+  #  allowed_security_group_ids = var.allowed_security_group_ids
+  #  allowed_cidr_blocks = var.allowed_cidr_blocks
+  #  database_name = var.database_name
+  #  master_username = var.master_username
+
+  tags = var.tags
+}
