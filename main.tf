@@ -6,20 +6,25 @@ terraform {
 module "vpc" {
   source = "./modules/vpc"
 
-  project                = var.project
-  environment            = var.environment
-  aws_region             = var.aws_region
-  vpc_cidr               = var.vpc_cidr
-  azs                    = var.azs
-  public_subnets         = var.public_subnets
-  private_app_subnets    = var.private_app_subnets
-  private_db_subnets     = var.private_db_subnets
-  enable_nat_gateway     = var.enable_nat_gateway
-  single_nat_gateway     = var.single_nat_gateway
-  one_nat_gateway_per_az = var.one_nat_gateway_per_az
+  project                 = var.project
+  environment             = var.environment
+  aws_region              = var.aws_region
+  vpc_cidr                = var.vpc_cidr
+  azs                     = var.azs
+  az_count                = var.az_count
+  use_az_count            = var.use_az_count
+  public_subnets          = var.public_subnets
+  private_app_subnets     = var.private_app_subnets
+  private_db_subnets      = var.private_db_subnets
+  enable_database_subnets = var.enable_database_subnets
+  enable_nat_gateway      = var.enable_nat_gateway
+  single_nat_gateway      = var.single_nat_gateway
+  one_nat_gateway_per_az  = var.one_nat_gateway_per_az
   # === Key settings for EIP reuse ===
-  reuse_nat_ips       = true                           # ← Important
-  external_nat_ip_ids = [aws_eip.nat[0].allocation_id] # from eip.tf
+  # var.external_nat_ip_ids takes precedence when populated; otherwise fall
+  # back to the persistent EIP managed in eip.tf.
+  reuse_nat_ips       = true # ← Important
+  external_nat_ip_ids = length(var.external_nat_ip_ids) > 0 ? var.external_nat_ip_ids : [aws_eip.nat[0].allocation_id]
   # ===
   vpc_flow_logs_retention_in_days = var.vpc_flow_logs_retention_in_days
   tags                            = var.tags
@@ -87,7 +92,6 @@ module "asg_spot" {
   project           = var.project
   environment       = var.environment
   aws_region        = var.aws_region
-  vpc_id            = module.vpc.vpc_id
   subnet_ids        = module.vpc.private_subnets
   security_group_id = module.security_groups.sg_app.security_group_id
 

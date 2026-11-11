@@ -6,13 +6,22 @@ data "aws_region" "current" {}
 # Local value to choose correct userdata file
 # =============================================
 locals {
-  #  userdata_file = var.llm_framework == "vllm" ? "userdata-vllm.sh" : "userdata.sh"
-  # Choose userdata script based on framework + instance type
+  # The first entry of asg_instance_types determines the runtime flavour:
+  # AWS Inferentia2 (inf2.*) instances need the Neuron variant of the vLLM
+  # userdata. Guarded with length() so an empty list fails cleanly instead
+  # of raising "Invalid index".
+  is_neuron = (
+    var.llm_framework == "vllm" &&
+    length(var.asg_instance_types) > 0 &&
+    startswith(var.asg_instance_types[0], "inf2.")
+  )
+
+  # var.llm_framework is validated to be "ollama" or "vllm", so the final
+  # branch covers every vLLM case that is not Inferentia2.
   userdata_file = (
     var.llm_framework == "ollama" ? "userdata.sh" :
-    (var.llm_framework == "vllm" && startswith(var.asg_instance_types[0], "inf2.")) ? "userdata-vllm-neuron.sh" :
-    (var.llm_framework == "vllm") ? "userdata-vllm.sh" :
-    "userdata.sh"  # fallback
+    local.is_neuron ? "userdata-vllm-neuron.sh" :
+    "userdata-vllm.sh"
   )
 
   userdata_vars = {
@@ -392,12 +401,14 @@ resource "aws_autoscaling_group" "spot" {
       }
     }
     instances_distribution {
-      on_demand_base_capacity = 0
+      on_demand_base_capacity                  = 0
       on_demand_percentage_above_base_capacity = var.use_spot ? 0 : 100
-      spot_allocation_strategy = var.use_spot ? "price-capacity-optimized" : null
+      spot_allocation_strategy                 = var.use_spot ? "price-capacity-optimized" : null
     }
   }
 
+  # capacity_rebalance only has any effect when Spot capacity is in use. Left
+  # as a constant true to avoid a plan diff; it is a no-op at 100% on-demand.
   capacity_rebalance = true
 
   tag {

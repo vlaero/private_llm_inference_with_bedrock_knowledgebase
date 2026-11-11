@@ -6,9 +6,11 @@ output "sg_app" {
   value = module.sg_app
 }
 
-# Exported so the ALB listener and target group can bind to the same port
-# the security groups allow. Set the target group health_check port to
-# "traffic-port" so the health check uses this port too.
+# The single port the app-tier security groups allow, derived from
+# var.llm_framework. Exported so whatever fronts the instance — an ALB
+# listener/target group, or DNS pointed straight at the instance IP — agrees
+# with the security groups on one port. An ALB target group should also set
+# health_check port = "traffic-port" so the health check uses this port.
 output "llm_port" {
   description = "Inference server port derived from var.llm_framework (ollama -> 11434, vllm -> 8000)."
   value       = local.llm_port

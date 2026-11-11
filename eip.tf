@@ -1,6 +1,9 @@
 # eip.tf - Persistent Elastic IP for NAT Gateway
 resource "aws_eip" "nat" {
-  count = var.enable_nat_gateway ? 1 : 1 # Always create the EIP
+  # Always created, even when the NAT gateway is disabled, so that
+  # aws_eip.nat[0] in main.tf is always a valid reference. Toggling this to
+  # conditional count requires guarding the reference in main.tf with try().
+  count = 1
 
   domain = "vpc"
 

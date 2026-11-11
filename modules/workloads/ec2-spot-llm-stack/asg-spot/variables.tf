@@ -13,11 +13,6 @@ variable "aws_region" {
   type        = string
 }
 
-variable "vpc_id" {
-  description = "VPC ID"
-  type        = string
-}
-
 variable "subnet_ids" {
   description = "Subnet IDs where the ASG will launch instances"
   type        = list(string)
@@ -47,7 +42,7 @@ variable "max_size" {
 }
 
 variable "use_spot" {
-  description = "Whether the ASG should use Spot capacity. Declared for forward compatibility: the ASG's mixed_instances_policy currently always requests Spot (spot_allocation_strategy = price-capacity-optimized). Set to false once the ASG block conditionally omits mixed_instances_policy."
+  description = "Use Spot capacity. true: on_demand_base_capacity 0, 0% on-demand above base, spot_allocation_strategy price-capacity-optimized. false: 100% on-demand."
   type        = bool
   default     = true
 }
@@ -91,6 +86,11 @@ variable "llm_framework" {
   description = "LLM backend to use: 'ollama' or 'vllm'"
   type        = string
   default     = "ollama"
+
+  validation {
+    condition     = contains(["ollama", "vllm"], lower(var.llm_framework))
+    error_message = "llm_framework must be either 'ollama' or 'vllm'."
+  }
 }
 
 variable "openclaw_temperature" {
@@ -176,42 +176,6 @@ variable "tensor_parallel_override" {
   type        = string
   description = "Override value for neuron tensor process. Used to override the autodetected setting on a larger instance when the model is to be compiled for running on a smaller instance."
   default     = "none"
-}
-
-variable "dockerhub_ecr_repository_prefix" {
-  type        = string
-  description = "The prefix for the pull-through cache rule (e.g., 'docker-hub')"
-  default     = "docker-hub"
-}
-
-variable "dockerhub_upstream_registry_url" {
-  type        = string
-  description = "The registry URL to cache (e.g., 'registry-1.docker.io' for Docker Hub)"
-  default     = "registry-1.docker.io"
-}
-
-variable "github_ecr_repository_prefix" {
-  type        = string
-  description = "The prefix for the pull-through cache rule (e.g., 'ghcr')"
-  default     = "ghcr"
-}
-
-variable "github_upstream_registry_url" {
-  type        = string
-  description = "The registry URL to cache (e.g., 'ghcr.io' for github)"
-  default     = "ghcr.io"
-}
-
-variable "ecr_public_ecr_repository_prefix" {
-  type        = string
-  description = "The prefix for the pull-through cache rule (e.g., 'ecr-public')"
-  default     = "ecr-public"
-}
-
-variable "ecr_public_upstream_registry_url" {
-  type        = string
-  description = "The registry URL to cache (e.g., 'public.ecr.aws' for ECR Public)"
-  default     = "public.ecr.aws"
 }
 
 variable "dockerhub_ecr_repository_url" {
