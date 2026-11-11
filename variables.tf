@@ -348,7 +348,7 @@ variable "embedding_model_id" {
 }
 
 variable "aurora_postgres_vector_dimension" {
-  description = "Number of dimensions in the knowledge base vector column. Null means the default for aurora_postgres_embedding_model_id. Must match what the embedding model actually emits; setting it lower than the model emits makes every ingest fail. Changing it on a populated table requires a manual migration — the schema step fails loudly rather than silently keeping the old dimension."
+  description = "Number of dimensions in the knowledge base vector column. Null means the default for embedding_model_id. Must match what the embedding model actually emits; setting it lower than the model emits makes every ingest fail. Changing it on a populated table requires a manual migration — the schema step fails loudly rather than silently keeping the old dimension."
   type        = number
   default     = null
 }
