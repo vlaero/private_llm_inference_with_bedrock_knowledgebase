@@ -73,6 +73,21 @@ resource "aws_s3_bucket_versioning" "userdata" {
   versioning_configuration { status = "Enabled" }
 }
 
+resource "aws_s3_bucket_server_side_encryption_configuration" "userdata" {
+  bucket = aws_s3_bucket.userdata.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+
+  # Suppress permanent diff caused by AWS provider
+  lifecycle {
+    ignore_changes = [rule]
+  }
+}
+
 # =============================================
 # S3 Bucket for Model Download Cache
 # =============================================
