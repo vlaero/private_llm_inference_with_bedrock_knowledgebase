@@ -4,6 +4,11 @@ variable "aws_region" {
   default     = "us-east-1"
 }
 
+variable "project" {
+  type        = string
+  description = "Project identifier used as the first component of every resource name. Combined with environment to keep names unique when several projects share an account and region."
+}
+
 variable "environment" {
   type        = string
   description = "Environment identifier used for naming resources (e.g., dev, prod, personal)"

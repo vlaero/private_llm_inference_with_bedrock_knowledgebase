@@ -2,7 +2,7 @@
 
 # 1. Execution Role for Bedrock Knowledge Base (Model Access)
 resource "aws_iam_role" "bedrock_execution" {
-  name = "${var.environment}-bedrock-kb-execution-role"
+  name = "${var.project}-${var.environment}-bedrock-kb-execution-role"
 
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
@@ -26,7 +26,7 @@ resource "aws_iam_role" "bedrock_execution" {
 }
 
 resource "aws_iam_role_policy" "bedrock_execution_policy" {
-  name = "${var.environment}-bedrock-kb-execution-policy"
+  name = "${var.project}-${var.environment}-bedrock-kb-execution-policy"
   role = aws_iam_role.bedrock_execution.id
 
   policy = jsonencode({
@@ -44,7 +44,7 @@ resource "aws_iam_role_policy" "bedrock_execution_policy" {
 
 # 2. RDS Connection Role for Bedrock (Data API & Secrets Access)
 resource "aws_iam_role" "bedrock_rds_connection" {
-  name = "${var.environment}-bedrock-rds-connection-role"
+  name = "${var.project}-${var.environment}-bedrock-rds-connection-role"
 
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
@@ -68,7 +68,7 @@ resource "aws_iam_role" "bedrock_rds_connection" {
 }
 
 resource "aws_iam_role_policy" "bedrock_rds_connection_policy" {
-  name = "${var.environment}-bedrock-rds-connection-policy"
+  name = "${var.project}-${var.environment}-bedrock-rds-connection-policy"
   role = aws_iam_role.bedrock_rds_connection.id
 
   policy = jsonencode({
@@ -105,14 +105,14 @@ data "aws_caller_identity" "current" {}
 # --- NETWORKING & SECURITY ---
 
 resource "aws_db_subnet_group" "rag_subnet_group" {
-  name       = "${var.environment}-rag-subnet-group"
+  name       = "${var.project}-${var.environment}-rag-subnet-group"
   subnet_ids = var.subnet_ids
 
-  tags = merge(var.tags, { Name = "${var.environment}-rag-db-subnet-group" })
+  tags = merge(var.tags, { Name = "${var.project}-${var.environment}-rag-db-subnet-group" })
 }
 
 resource "aws_security_group" "rag_db_sg" {
-  name        = "${var.environment}-rag-db-sg"
+  name        = "${var.project}-${var.environment}-rag-db-sg"
   description = "Security group for RAG Aurora PostgreSQL cluster"
   vpc_id      = var.vpc_id
 
@@ -123,7 +123,7 @@ resource "aws_security_group" "rag_db_sg" {
     cidr_blocks = ["0.0.0.0/0"]
   }
 
-  tags = merge(var.tags, { Name = "${var.environment}-rag-db-sg" })
+  tags = merge(var.tags, { Name = "${var.project}-${var.environment}-rag-db-sg" })
 }
 
 resource "aws_security_group_rule" "allow_app_sgs" {
@@ -149,7 +149,7 @@ resource "aws_security_group_rule" "allow_cidrs" {
 # --- DATABASE CLUSTER ---
 
 resource "aws_rds_cluster" "rag_db" {
-  cluster_identifier          = "${var.environment}-rag-cluster"
+  cluster_identifier          = "${var.project}-${var.environment}-rag-cluster"
   engine                      = "aurora-postgresql"
   engine_version              = var.engine_version
   database_name               = var.database_name
@@ -166,11 +166,11 @@ resource "aws_rds_cluster" "rag_db" {
     max_capacity = var.max_capacity
   }
 
-  tags = merge(var.tags, { Name = "${var.environment}-rag-cluster" })
+  tags = merge(var.tags, { Name = "${var.project}-${var.environment}-rag-cluster" })
 }
 
 resource "aws_rds_cluster_instance" "rag_instance" {
-  identifier         = "${var.environment}-rag-instance"
+  identifier         = "${var.project}-${var.environment}-rag-instance"
   cluster_identifier = aws_rds_cluster.rag_db.id
   instance_class     = "db.serverless"
   engine             = aws_rds_cluster.rag_db.engine
@@ -180,7 +180,7 @@ resource "aws_rds_cluster_instance" "rag_instance" {
   # engine version upgrades.
   engine_version = var.engine_version
 
-  tags = merge(var.tags, { Name = "${var.environment}-rag-instance" })
+  tags = merge(var.tags, { Name = "${var.project}-${var.environment}-rag-instance" })
 }
 
 # --- AUTOMATED DATABASE SCHEMA INITIALIZATION ---
@@ -239,13 +239,15 @@ resource "null_resource" "init_db_schema" {
   depends_on = [
     aws_rds_cluster_instance.rag_instance
   ]
+
+  triggers_replace = []
 }
 
 
 # --- BEDROCK KNOWLEDGE BASE ---
 
 resource "aws_bedrockagent_knowledge_base" "rag_kb" {
-  name     = "${var.environment}_rag_kb"
+  name     = "${var.project}-${var.environment}-rag-kb"
   role_arn = aws_iam_role.bedrock_execution.arn
 
   knowledge_base_configuration {
