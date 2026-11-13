@@ -266,12 +266,22 @@ resource "null_resource" "init_db_schema" {
     # silently ignored as long as the final CREATE INDEX succeeds.
     #
     # Requires the AWS CLI on the machine running Terraform, with permission
-    # to call rds-data:ExecuteStatement against this cluster.
+    # to call rds-data:ExecuteStatement against this cluster. Satisfied by
+    # CloudShell, which has the CLI preinstalled and inherits the calling
+    # principal's permissions.
+    #
+    # --region is passed explicitly on every call. Without it the CLI falls
+    # back to AWS_REGION / AWS_DEFAULT_REGION, which is the region the shell
+    # session was opened in and need not match var.aws_region. A mismatch
+    # fails with ResourceNotFoundException against the cluster ARN after the
+    # cluster has already been created. Pinning it to var.aws_region keeps
+    # the local-exec aligned with the region the provider is configured for.
     command = <<EOF
       set -e
 
       # Enable vector extension
       aws rds-data execute-statement \
+        --region "${var.aws_region}" \
         --resource-arn "${aws_rds_cluster.rag_db.arn}" \
         --secret-arn "${aws_rds_cluster.rag_db.master_user_secret[0].secret_arn}" \
         --database "${var.database_name}" \
@@ -279,12 +289,14 @@ resource "null_resource" "init_db_schema" {
 
       # Create dedicated schema & table
       aws rds-data execute-statement \
+        --region "${var.aws_region}" \
         --resource-arn "${aws_rds_cluster.rag_db.arn}" \
         --secret-arn "${aws_rds_cluster.rag_db.master_user_secret[0].secret_arn}" \
         --database "${var.database_name}" \
         --sql "CREATE SCHEMA IF NOT EXISTS bedrock_integration;"
 
       aws rds-data execute-statement \
+        --region "${var.aws_region}" \
         --resource-arn "${aws_rds_cluster.rag_db.arn}" \
         --secret-arn "${aws_rds_cluster.rag_db.master_user_secret[0].secret_arn}" \
         --database "${var.database_name}" \
@@ -297,6 +309,7 @@ resource "null_resource" "init_db_schema" {
       # vector_dimension change therefore fails here rather than surfacing
       # later as a dimension-mismatch on every ingest.
       aws rds-data execute-statement \
+        --region "${var.aws_region}" \
         --resource-arn "${aws_rds_cluster.rag_db.arn}" \
         --secret-arn "${aws_rds_cluster.rag_db.master_user_secret[0].secret_arn}" \
         --database "${var.database_name}" \
@@ -304,12 +317,14 @@ resource "null_resource" "init_db_schema" {
 
       # Create HNSW Vector Index & GIN Index for fast filtering
       aws rds-data execute-statement \
+        --region "${var.aws_region}" \
         --resource-arn "${aws_rds_cluster.rag_db.arn}" \
         --secret-arn "${aws_rds_cluster.rag_db.master_user_secret[0].secret_arn}" \
         --database "${var.database_name}" \
         --sql "CREATE INDEX IF NOT EXISTS bedrock_kb_vector_hnsw_idx ON bedrock_integration.bedrock_kb USING hnsw (vector vector_cosine_ops) WITH (m = 16, ef_construction = 64);"
 
       aws rds-data execute-statement \
+        --region "${var.aws_region}" \
         --resource-arn "${aws_rds_cluster.rag_db.arn}" \
         --secret-arn "${aws_rds_cluster.rag_db.master_user_secret[0].secret_arn}" \
         --database "${var.database_name}" \
