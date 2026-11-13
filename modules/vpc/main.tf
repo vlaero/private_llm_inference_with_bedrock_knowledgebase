@@ -5,7 +5,7 @@ locals {
   azs = var.use_az_count ? data.aws_availability_zones.available.names : var.azs
   final_azs = slice(local.azs, 0, min(var.az_count, length(local.azs)))
 
-  # validation for whether db subnet group can be crete.  This will fail with only 1 AZ
+  # validation for whether db subnet group can be created.  This will fail with only 1 AZ
   invalid_db_config = (
     var.enable_database_subnets &&
     length(local.final_azs) < 2
