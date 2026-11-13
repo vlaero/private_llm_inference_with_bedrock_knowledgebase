@@ -172,13 +172,31 @@ module "documents_bucket" {
 
 # RAG database + Bedrock Knowledge Base.
 #
-# Wired to the private app subnets, so 'enable_database_subnets' is NOT
-# required for this module; that variable only controls the dedicated
-# database subnets in modules/vpc.
+# Deployed into the dedicated database subnets so the vector store is network
+# isolated from the application tier.
 #
-# The subnet list must span at least two AZs for aws_db_subnet_group to
-# succeed. The az_count >= 2 guard in modules/vpc only covers the case where
-# enable_database_subnets is true, so this module relies on the defaults.
+# Two prerequisites, both satisfied by the defaults and both enforced at plan
+# time rather than left to fail at apply:
+#
+#   1. enable_database_subnets must be true (the root default). When it is
+#      false, module.vpc.database_subnets is an empty list and this module's
+#      aws_db_subnet_group fails with "expected length of subnet_ids to be at
+#      least 2".
+#   2. The VPC must span at least two AZs AND private_db_subnets must contain
+#      at least two CIDRs, because aws_db_subnet_group requires a subnet in
+#      two different AZs. The AZ minimum is enforced by the azs / az_count
+#      validations in modules/vpc/variables.tf; the subnet-count minimum by
+#      the validate_db_subnets precondition in modules/vpc/main.tf. Note both
+#      are needed: two AZs with one subnet CIDR still yields a single-subnet
+#      subnet group.
+#
+# Neither the app tier nor Bedrock loses access as a result:
+#   - The app tier reaches Postgres because ingress is granted by security
+#     group reference (allowed_security_group_ids below), not by subnet, and
+#     both tiers live in the same VPC.
+#   - Bedrock Knowledge Base writes embeddings through the RDS Data API
+#     (enable_http_endpoint), which is AWS-side and independent of the
+#     cluster's subnet placement.
 module "aurora_postgres_bedrock_knowledge_base" {
   source = "./modules/aurora-postgres-bedrock-knowledge-base"
 
