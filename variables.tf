@@ -85,7 +85,7 @@ variable "private_app_subnets" {
 }
 
 variable "private_db_subnets" {
-  description = "CIDR blocks for database tier private subnets"
+  description = "CIDR blocks for database tier private subnets. The RAG Aurora cluster is deployed here, so this must contain at least two entries in two different AZs."
   type        = list(string)
   default     = ["10.0.21.0/24", "10.0.22.0/24", "10.0.23.0/24"]
 }
@@ -97,9 +97,9 @@ variable "enable_nat_gateway" {
 }
 
 variable "enable_database_subnets" {
-  description = "Whether to create database subnets and DB subnet group"
+  description = "Whether to create database subnets and DB subnet group. This must remain true: module.aurora_postgres_bedrock_knowledge_base is deployed into these subnets, so disabling them leaves the Aurora cluster and its DB subnet group with no subnet to live in."
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "external_nat_ip_ids" {
@@ -309,9 +309,11 @@ variable "zone_name" {
 }
 
 # === used by Aurora Postgres Bedrock Knowledge Base module ==
-# This module is wired to the private app subnets (module.vpc.private_subnets),
-# so 'enable_database_subnets' is NOT required for it. That variable only
-# controls the dedicated database subnets in modules/vpc.
+# The cluster is wired to module.vpc.database_subnets, so
+# enable_database_subnets (above) must remain true and private_db_subnets must
+# span at least two AZs. Neither the app tier nor Bedrock loses access:
+# app-tier connectivity is granted by security-group reference, and Bedrock
+# writes vectors through the RDS Data API.
 
 variable "aurora_postgres_min_acus" {
   description = "Minimum ACUs for the Aurora Serverless v2 cluster"

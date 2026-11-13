@@ -5,10 +5,26 @@ locals {
   azs = var.use_az_count ? data.aws_availability_zones.available.names : var.azs
   final_azs = slice(local.azs, 0, min(var.az_count, length(local.azs)))
 
-  # validation for whether db subnet group can be created.  This will fail with only 1 AZ
+  # Validation for whether the DB subnet group can be created. AWS requires a
+  # DB subnet group to span at least two AZs, so a single-AZ database tier is
+  # rejected here rather than at apply.
+  #
+  # This guard previously never fired because database subnets were not used
+  # by any consumer. The Aurora knowledge base module is now deployed into
+  # module.vpc.database_subnets, so enable_database_subnets is true by default
+  # and both conditions below are part of the normal path.
   invalid_db_config = (
     var.enable_database_subnets &&
     length(local.final_azs) < 2
+  )
+
+  # A database subnet group also needs at least two subnets. This is checked
+  # against the CIDR list in the variables rather than against
+  # module.vpc.database_subnets, because the latter only resolves after the
+  # subnets are created and is unknown during planning.
+  invalid_db_subnet_list = (
+    var.enable_database_subnets &&
+    length(var.private_db_subnets) < 2
   )
 }
 
@@ -21,6 +37,11 @@ resource "terraform_data" "validate_db_subnets" {
     precondition {
       condition     = !local.invalid_db_config
       error_message = "Database subnets require at least 2 AZs."
+    }
+
+    precondition {
+      condition     = !local.invalid_db_subnet_list
+      error_message = "enable_database_subnets = true requires at least 2 entries in private_db_subnets, because the RAG Aurora cluster is deployed into these subnets and aws_db_subnet_group requires two subnets in two AZs. Got ${length(var.private_db_subnets)}."
     }
   }
 }
