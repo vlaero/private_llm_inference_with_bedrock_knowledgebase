@@ -55,6 +55,32 @@ variable "single_nat_gateway" {
 # Keys unavailable in ap-southeast-4 (will fail at apply if enabled):
 # sagemaker_featurestore_runtime, bedrock_agent, bedrock_agent_runtime,
 # bedrock_agentcore.
+#
+# --- Setting this from the environment ---
+# This variable is a map(bool), so TF_VAR_vpc_endpoints must hold an HCL
+# object expression, not a bare string. Quote it:
+#
+#   # add STS/KMS/Secrets Manager on top of the defaults
+#   export TF_VAR_vpc_endpoints='{ sts = true, kms = true, secretsmanager = true }'
+#
+#   # turn OFF a default-on endpoint (must be an explicit false)
+#   export TF_VAR_vpc_endpoints='{ s3 = false }'
+#
+# There is no "enable only these" mode: the map above yields STS + KMS +
+# Secrets Manager *plus* the six defaults. Turning a default-on endpoint off
+# means naming it with false.
+#
+# Precedence is the reverse of what most people expect: environment variables
+# are the LOWEST precedence source. Any terraform.tfvars, *.auto.tfvars or
+# -var-file that sets vpc_endpoints wins over TF_VAR_vpc_endpoints, and
+# because the map is replaced wholesale rather than merged key-by-key, the
+# file's entire map takes effect. Prefer a file (see
+# envs/dev.endpoints.tfvars) when the value needs to be reviewed or shared.
+#
+# Note the old per-endpoint flags no longer exist: TF_VAR_enable_ecr_endpoint
+# has no matching variable and is now ignored silently. ECR (ecr_api and
+# ecr_dkr) is on by default, so the equivalent of that export is to set
+# nothing at all. Keys not present in the catalogue are rejected at plan time.
 variable "vpc_endpoints" {
   description = "Per-endpoint enable/disable overrides for VPC endpoints. Keys must match entries in the module endpoint catalogue."
   type        = map(bool)
