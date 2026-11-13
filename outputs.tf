@@ -1,9 +1,19 @@
-output "bucket_arn" {
-  description = "ARN of the documents bucket. Pass to modules/aurora-postgres-bedrock-knowledge-base as data_source_bucket_arn."
-  value       = aws_s3_bucket.documents.arn
+output "vpc_id" {
+  value = module.vpc.vpc_id
 }
 
-output "bucket_id" {
-  description = "Name of the documents bucket. Upload source documents here before running the first ingestion job."
-  value       = aws_s3_bucket.documents.id
+output "public_subnets" {
+  value = module.vpc.public_subnets
+}
+
+output "private_app_subnets" {
+  value = module.vpc.private_subnets
+}
+
+output "alb_security_group_id" {
+  value = module.security_groups.sg_alb.security_group_id
+}
+
+output "app_security_group_id" {
+  value = module.security_groups.sg_app.security_group_id
 }
