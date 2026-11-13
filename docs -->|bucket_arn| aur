@@ -1,7 +1,0 @@
-
-### RAG data flow
-
-Ingestion is intentionally **not** a Terraform concern — uploading documents and
-starting an ingestion job are separate, repeatable steps, so the corpus can be
-refreshed without an apply.
-
