@@ -57,9 +57,13 @@ resource "terraform_data" "validate_vector_dimension" {
 }
 
 
-# --- IAM ROLES & POLICIES FOR BEDROCK ---
+# --- IAM ---
 
-# 1. Execution Role for Bedrock Knowledge Base (Model Access + Data Source Read)
+# Execution role for the Bedrock Knowledge Base. This is the single role the
+# service assumes: it needs to invoke the embedding model, read the source
+# document bucket, read the RDS-managed master user secret, and call the RDS
+# Data API to write vectors. There is no separate connection role — the RDS
+# storage backend has no `primary_role_arn` argument; it uses this role.
 resource "aws_iam_role" "bedrock_execution" {
   name = "${var.project}-${var.environment}-bedrock-kb-execution-role"
 
@@ -100,6 +104,27 @@ resource "aws_iam_role_policy" "bedrock_execution_policy" {
           Action   = "bedrock:InvokeModel"
           Resource = "arn:aws:bedrock:${var.aws_region}::foundation-model/${var.embedding_model_id}"
         },
+        {
+          Sid    = "AllowSecretsManagerAccess"
+          Effect = "Allow"
+          Action = [
+            "secretsmanager:GetSecretValue",
+            "secretsmanager:DescribeSecret"
+          ]
+          Resource = [aws_rds_cluster.rag_db.master_user_secret[0].secret_arn]
+        },
+        {
+          Sid    = "AllowRDSServerlessDataAPI"
+          Effect = "Allow"
+          Action = [
+            "rds-data:ExecuteStatement",
+            "rds-data:BatchExecuteStatement",
+            "rds-data:BeginTransaction",
+            "rds-data:CommitTransaction",
+            "rds-data:RollbackTransaction"
+          ]
+          Resource = [aws_rds_cluster.rag_db.arn]
+        },
       ],
       var.data_source_bucket_arn == null ? [] : [
         {
@@ -116,63 +141,6 @@ resource "aws_iam_role_policy" "bedrock_execution_policy" {
         },
       ],
     )
-  })
-}
-
-# 2. RDS Connection Role for Bedrock (Data API & Secrets Access)
-resource "aws_iam_role" "bedrock_rds_connection" {
-  name = "${var.project}-${var.environment}-bedrock-rds-connection-role"
-
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Action = "sts:AssumeRole"
-        Effect = "Allow"
-        Principal = {
-          Service = "bedrock.amazonaws.com"
-        }
-        Condition = {
-          StringEquals = {
-            "aws:SourceAccount" = data.aws_caller_identity.current.account_id
-          }
-        }
-      }
-    ]
-  })
-
-  tags = var.tags
-}
-
-resource "aws_iam_role_policy" "bedrock_rds_connection_policy" {
-  name = "${var.project}-${var.environment}-bedrock-rds-connection-policy"
-  role = aws_iam_role.bedrock_rds_connection.id
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Sid    = "AllowSecretsManagerAccess"
-        Effect = "Allow"
-        Action = [
-          "secretsmanager:GetSecretValue",
-          "secretsmanager:DescribeSecret"
-        ]
-        Resource = [aws_rds_cluster.rag_db.master_user_secret[0].secret_arn]
-      },
-      {
-        Sid    = "AllowRDSServerlessDataAPI"
-        Effect = "Allow"
-        Action = [
-          "rds-data:ExecuteStatement",
-          "rds-data:BatchExecuteStatement",
-          "rds-data:BeginTransaction",
-          "rds-data:CommitTransaction",
-          "rds-data:RollbackTransaction"
-        ]
-        Resource = [aws_rds_cluster.rag_db.arn]
-      }
-    ]
   })
 }
 
@@ -351,23 +319,26 @@ resource "aws_bedrockagent_knowledge_base" "rag_kb" {
     rds_configuration {
       resource_arn           = aws_rds_cluster.rag_db.arn
       credentials_secret_arn = aws_rds_cluster.rag_db.master_user_secret[0].secret_arn
-      primary_role_arn       = aws_iam_role.bedrock_rds_connection.arn
       database_name          = var.database_name
       table_name             = "bedrock_integration.bedrock_kb"
-      vector_field           = "vector"
-      text_field             = "chunk"
-      metadata_field         = "metadata"
+
+      # Bedrock's RDS storage backend expects the column mapping in a
+      # dedicated field_mapping block. primary_key_field is required and
+      # must match the table's primary key (id UUID in the schema step).
+      field_mapping {
+        primary_key_field = "id"
+        vector_field      = "vector"
+        text_field        = "chunk"
+        metadata_field    = "metadata"
+      }
     }
   }
 
-  # The IAM policies must exist before creation, or Bedrock assumes the roles
-  # and fails with an authorisation error. They are on an independent branch
-  # of the graph — both reference the cluster for the secret ARN but nothing
-  # orders them ahead of this resource — so they are listed explicitly.
+  # The execution role and its policy must exist before creation, or Bedrock
+  # assumes the role and fails with an authorisation error.
   depends_on = [
     null_resource.init_db_schema,
     aws_iam_role_policy.bedrock_execution_policy,
-    aws_iam_role_policy.bedrock_rds_connection_policy,
   ]
 
   tags = var.tags
