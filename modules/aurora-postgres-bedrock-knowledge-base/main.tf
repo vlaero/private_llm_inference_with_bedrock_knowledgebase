@@ -56,6 +56,29 @@ resource "terraform_data" "validate_vector_dimension" {
   }
 }
 
+# create_data_source is a plan-time boolean precisely so the data source's
+# `count` can be decided without knowing whether the bucket exists yet. The
+# ARN is not usable for that decision because a bucket created by a sibling
+# module in the same apply has an ARN that is unknown until apply.
+#
+# This resource enforces the pairing: create_data_source = true with a null
+# ARN is a configuration error. Where the ARN is unknown at plan time the
+# check is deferred to apply, which is fine — it will still fire before the
+# data source resource is created.
+resource "terraform_data" "validate_data_source_config" {
+  input = {
+    create = var.create_data_source
+    arn    = var.data_source_bucket_arn
+  }
+
+  lifecycle {
+    precondition {
+      condition     = !var.create_data_source || var.data_source_bucket_arn != null
+      error_message = "create_data_source = true requires data_source_bucket_arn to be set."
+    }
+  }
+}
+
 
 # --- IAM ---
 
@@ -92,7 +115,7 @@ resource "aws_iam_role_policy" "bedrock_execution_policy" {
   name = "${var.project}-${var.environment}-bedrock-kb-execution-policy"
   role = aws_iam_role.bedrock_execution.id
 
-  # The S3 statement is appended only when a documents bucket is supplied, so
+  # The S3 statement is appended only when a data source is being created, so
   # a deployment with no data source does not carry unused S3 permissions.
   policy = jsonencode({
     Version = "2012-10-17"
@@ -126,7 +149,7 @@ resource "aws_iam_role_policy" "bedrock_execution_policy" {
           Resource = [aws_rds_cluster.rag_db.arn]
         },
       ],
-      var.data_source_bucket_arn == null ? [] : [
+      var.create_data_source ? [
         {
           Sid    = "AllowDataSourceBucketRead"
           Effect = "Allow"
@@ -139,7 +162,7 @@ resource "aws_iam_role_policy" "bedrock_execution_policy" {
             "${var.data_source_bucket_arn}/*"
           ]
         },
-      ],
+      ] : [],
     )
   })
 }
@@ -346,19 +369,25 @@ resource "aws_bedrockagent_knowledge_base" "rag_kb" {
 
 # --- BEDROCK DATA SOURCE ---
 #
-# Created only when a documents bucket is supplied. Creating a data source
-# does not ingest anything: a StartIngestionJob call against this data source
-# is required afterwards. That call is deliberately not made here — it would
-# make the ingestion schedule a Terraform concern, and documents arrive on
-# their own timetable. Trigger it from the upload side (for example an S3
-# event notification) or manually via the CLI.
+# Created only when create_data_source is true. count cannot be driven by
+# data_source_bucket_arn: when the bucket is created by a sibling module in
+# the same apply, that ARN is unknown until apply and OpenTofu rejects an
+# unknown count value. create_data_source is a plan-time boolean, so the
+# count is decidable. The ARN itself remains a computed resource attribute
+# used only inside the resource body, which is fine.
+#
+# Creating a data source does not ingest anything: a StartIngestionJob call
+# against this data source is required afterwards. That call is deliberately
+# not made here — it would make the ingestion schedule a Terraform concern,
+# and documents arrive on their own timetable. Trigger it from the upload side
+# (for example an S3 event notification) or manually via the CLI.
 #
 # Note: this resource does not accept `tags` in the pinned AWS provider
 # version. Tagging it would require a provider upgrade, and the
 # default_tags block in the root provider config (if present) already
 # applies to it.
 resource "aws_bedrockagent_data_source" "documents" {
-  count = var.data_source_bucket_arn == null ? 0 : 1
+  count = var.create_data_source ? 1 : 0
 
   knowledge_base_id = aws_bedrockagent_knowledge_base.rag_kb.id
   name              = "${var.project}-${var.environment}-documents"
@@ -371,9 +400,12 @@ resource "aws_bedrockagent_data_source" "documents" {
   }
 
   # Same race as the knowledge base itself: Bedrock assumes the execution role
-  # during creation, so the S3 grant must already be in place.
+  # during creation, so the S3 grant must already be in place. The config
+  # validator runs first so a mismatched create_data_source / ARN pairing
+  # fails with a clear message rather than a confusing ARM error.
   depends_on = [
     null_resource.init_db_schema,
     aws_iam_role_policy.bedrock_execution_policy,
+    terraform_data.validate_data_source_config,
   ]
 }

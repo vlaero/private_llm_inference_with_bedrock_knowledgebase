@@ -198,12 +198,19 @@ module "aurora_postgres_bedrock_knowledge_base" {
   vector_dimension           = var.aurora_postgres_vector_dimension
   embedding_model_dimensions = var.aurora_postgres_embedding_model_dimensions
 
-  # Source documents. Supplying an ARN creates an aws_bedrockagent_data_source
-  # and grants the Bedrock execution role read access scoped to this bucket.
+  # Source documents.
+  #
+  # create_data_source is a plan-time boolean because count on the data source
+  # resource cannot depend on bucket_arn — when the bucket is created by a
+  # sibling module in the same apply, its ARN is unknown until apply and
+  # OpenTofu rejects an unknown count. Setting create_data_source = true here
+  # is the trigger; data_source_bucket_arn just supplies the value.
+  #
   # Creating the data source does not ingest anything — a StartIngestionJob
-  # call is still required, deliberately left out of Terraform so the ingestion
-  # schedule is decoupled from apply. The data source ID is exported as
-  # module.aurora_postgres_bedrock_knowledge_base.data_source_id.
+  # call is still required, deliberately left out of Terraform so the
+  # ingestion schedule is decoupled from apply. The data source ID is exported
+  # as module.aurora_postgres_bedrock_knowledge_base.data_source_id.
+  create_data_source     = true
   data_source_bucket_arn = module.documents_bucket.bucket_arn
 
   # Without at least one source the RAG security group ends up with no

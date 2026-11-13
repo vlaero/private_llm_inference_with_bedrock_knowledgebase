@@ -114,21 +114,38 @@ variable "data_source_bucket_arn" {
   type        = string
   default     = null
   description = <<-EOT
-    ARN of the S3 bucket holding the source documents. When set, an
-    aws_bedrockagent_data_source is created against it and the Bedrock
-    execution role is granted read access scoped to that bucket. Null means
-    no data source is created: the knowledge base is provisioned and
-    queryable, but nothing can be synchronised into it.
+    ARN of the S3 bucket holding the source documents. Only used when
+    create_data_source is true. Null means no bucket: no data source will be
+    created, and this variable is ignored.
 
-    Creating the data source does not ingest anything. A StartIngestionJob
-    call is required afterwards, which this module does not perform — see
-    modules/platform/documents-bucket for the upload side.
+    Deliberately NOT the trigger for whether the data source exists. When the
+    bucket is created by a sibling module in the same apply, this value is an
+    AWS-computed attribute that is unknown at plan time, so using it as a
+    `count` condition fails with "Invalid count argument". Set
+    create_data_source instead.
   EOT
 
   validation {
     condition     = var.data_source_bucket_arn == null || can(regex("^arn:aws[a-z-]*:s3:::", var.data_source_bucket_arn))
     error_message = "data_source_bucket_arn, when set, must be an S3 bucket ARN of the form arn:aws:s3:::bucket-name."
   }
+}
+
+variable "create_data_source" {
+  type        = bool
+  description = <<-EOT
+    Whether to create an aws_bedrockagent_data_source against
+    data_source_bucket_arn.
+
+    Must be a plan-time-known boolean. data_source_bucket_arn cannot be used
+    as the trigger because when the bucket is created by a sibling module in
+    the same apply its ARN is only resolved at apply, and OpenTofu rejects
+    unknown count values.
+
+    Defaults to false so callers that have no bucket do not need to supply it.
+    A caller wiring up a documents bucket must set this to true.
+  EOT
+  default     = false
 }
 
 variable "tags" {
