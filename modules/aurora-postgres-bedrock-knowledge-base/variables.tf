@@ -110,6 +110,27 @@ variable "vector_dimension" {
   default     = null
 }
 
+variable "data_source_bucket_arn" {
+  type        = string
+  default     = null
+  description = <<-EOT
+    ARN of the S3 bucket holding the source documents. When set, an
+    aws_bedrockagent_data_source is created against it and the Bedrock
+    execution role is granted read access scoped to that bucket. Null means
+    no data source is created: the knowledge base is provisioned and
+    queryable, but nothing can be synchronised into it.
+
+    Creating the data source does not ingest anything. A StartIngestionJob
+    call is required afterwards, which this module does not perform — see
+    modules/platform/documents-bucket for the upload side.
+  EOT
+
+  validation {
+    condition     = var.data_source_bucket_arn == null || can(regex("^arn:aws[a-z-]*:s3:::", var.data_source_bucket_arn))
+    error_message = "data_source_bucket_arn, when set, must be an S3 bucket ARN of the form arn:aws:s3:::bucket-name."
+  }
+}
+
 variable "tags" {
   type        = map(string)
   description = "Common tags applied to every resource in this module"

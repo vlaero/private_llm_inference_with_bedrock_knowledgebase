@@ -59,7 +59,7 @@ resource "terraform_data" "validate_vector_dimension" {
 
 # --- IAM ROLES & POLICIES FOR BEDROCK ---
 
-# 1. Execution Role for Bedrock Knowledge Base (Model Access)
+# 1. Execution Role for Bedrock Knowledge Base (Model Access + Data Source Read)
 resource "aws_iam_role" "bedrock_execution" {
   name = "${var.project}-${var.environment}-bedrock-kb-execution-role"
 
@@ -88,16 +88,34 @@ resource "aws_iam_role_policy" "bedrock_execution_policy" {
   name = "${var.project}-${var.environment}-bedrock-kb-execution-policy"
   role = aws_iam_role.bedrock_execution.id
 
+  # The S3 statement is appended only when a documents bucket is supplied, so
+  # a deployment with no data source does not carry unused S3 permissions.
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
-      {
-        Sid      = "AllowModelInvocation"
-        Effect   = "Allow"
-        Action   = "bedrock:InvokeModel"
-        Resource = "arn:aws:bedrock:${var.aws_region}::foundation-model/${var.embedding_model_id}"
-      }
-    ]
+    Statement = concat(
+      [
+        {
+          Sid      = "AllowModelInvocation"
+          Effect   = "Allow"
+          Action   = "bedrock:InvokeModel"
+          Resource = "arn:aws:bedrock:${var.aws_region}::foundation-model/${var.embedding_model_id}"
+        },
+      ],
+      var.data_source_bucket_arn == null ? [] : [
+        {
+          Sid    = "AllowDataSourceBucketRead"
+          Effect = "Allow"
+          Action = [
+            "s3:GetObject",
+            "s3:ListBucket"
+          ]
+          Resource = [
+            var.data_source_bucket_arn,
+            "${var.data_source_bucket_arn}/*"
+          ]
+        },
+      ],
+    )
   })
 }
 
@@ -350,6 +368,37 @@ resource "aws_bedrockagent_knowledge_base" "rag_kb" {
     null_resource.init_db_schema,
     aws_iam_role_policy.bedrock_execution_policy,
     aws_iam_role_policy.bedrock_rds_connection_policy,
+  ]
+
+  tags = var.tags
+}
+
+# --- BEDROCK DATA SOURCE ---
+#
+# Created only when a documents bucket is supplied. Creating a data source
+# does not ingest anything: a StartIngestionJob call against this data source
+# is required afterwards. That call is deliberately not made here — it would
+# make the ingestion schedule a Terraform concern, and documents arrive on
+# their own timetable. Trigger it from the upload side (for example an S3
+# event notification) or manually via the CLI.
+resource "aws_bedrockagent_data_source" "documents" {
+  count = var.data_source_bucket_arn == null ? 0 : 1
+
+  knowledge_base_id = aws_bedrockagent_knowledge_base.rag_kb.id
+  name              = "${var.project}-${var.environment}-documents"
+
+  data_source_configuration {
+    type = "S3"
+    s3_configuration {
+      bucket_arn = var.data_source_bucket_arn
+    }
+  }
+
+  # Same race as the knowledge base itself: Bedrock assumes the execution role
+  # during creation, so the S3 grant must already be in place.
+  depends_on = [
+    null_resource.init_db_schema,
+    aws_iam_role_policy.bedrock_execution_policy,
   ]
 
   tags = var.tags

@@ -1,197 +1,59 @@
-# main.tf
-terraform {
-  required_version = ">= 1.10"
-}
-
-module "vpc" {
-  source = "./modules/vpc"
-
-  project                 = var.project
-  environment             = var.environment
-  aws_region              = var.aws_region
-  vpc_cidr                = var.vpc_cidr
-  azs                     = var.azs
-  az_count                = var.az_count
-  use_az_count            = var.use_az_count
-  public_subnets          = var.public_subnets
-  private_app_subnets     = var.private_app_subnets
-  private_db_subnets      = var.private_db_subnets
-  enable_database_subnets = var.enable_database_subnets
-  enable_nat_gateway      = var.enable_nat_gateway
-  single_nat_gateway      = var.single_nat_gateway
-  one_nat_gateway_per_az  = var.one_nat_gateway_per_az
-  # === Key settings for EIP reuse ===
-  # var.external_nat_ip_ids takes precedence when populated; otherwise fall
-  # back to the persistent EIP managed in eip.tf.
-  reuse_nat_ips       = true # ← Important
-  external_nat_ip_ids = length(var.external_nat_ip_ids) > 0 ? var.external_nat_ip_ids : [aws_eip.nat[0].allocation_id]
-  # ===
-  vpc_flow_logs_retention_in_days = var.vpc_flow_logs_retention_in_days
-  tags                            = var.tags
-}
-
-module "security_groups" {
-  source = "./modules/workloads/ec2-spot-llm-stack/security-groups"
-
-  llm_framework = var.llm_framework
-  project       = var.project
-  environment   = var.environment
-  vpc_id        = module.vpc.vpc_id
-  tags          = var.tags
-}
-
-# Platform-owned endpoint SG. Any workload that needs to reach S3 / ECR /
-# Secrets Manager through the interface endpoints registers its security
-# group in source_security_group_ids below.
-module "vpc_endpoints_sg" {
-  source = "./modules/platform/vpc-endpoints-sg"
-
-  project     = var.project
-  environment = var.environment
-  vpc_id      = module.vpc.vpc_id
-
-  # Each workload that must use the VPC endpoints adds its SG id here.
-  # When the database workload module exists, append:
-  #   module.rds.security_group_id
-  source_security_group_ids = [
-    module.security_groups.sg_app.security_group_id,
-  ]
-
-  tags = var.tags
-}
-
-module "vpc_endpoints" {
-  source = "./modules/vpc-endpoints"
-
-  project                 = var.project
-  environment             = var.environment
-  vpc_id                  = module.vpc.vpc_id
-  private_subnets         = module.vpc.private_subnets
-  private_route_table_ids = module.vpc.private_route_table_ids
-  sg_endpoint_id          = module.vpc_endpoints_sg.security_group_id
-
-  # Single override map; unlisted endpoints fall back to their catalogue
-  # defaults. See modules/vpc-endpoints/main.tf for the full key list.
-  endpoints = var.vpc_endpoints
-
-  tags = var.tags
-}
-
-module "backup_bucket" {
-  source = "./modules/s3-backup"
-
-  project     = var.project
-  environment = var.environment
-  aws_region  = var.aws_region
-  tags        = var.tags
-}
-
-module "asg_spot" {
-  source = "./modules/workloads/ec2-spot-llm-stack/asg-spot"
-
-  project           = var.project
-  environment       = var.environment
-  aws_region        = var.aws_region
-  subnet_ids        = module.vpc.private_subnets
-  security_group_id = module.security_groups.sg_app.security_group_id
-
-  dockerhub_ecr_repository_url  = module.ecr_cache.dockerhub_repository_url
-  github_ecr_repository_url     = module.ecr_cache.github_repository_url
-  ecr_public_ecr_repository_url = module.ecr_cache.ecr_public_repository_url
-
-  asg_instance_types      = var.asg_instance_types
-  ami_name_filter         = var.ami_name_filter
-  ami_architecture        = var.ami_architecture
-  backup_bucket_name      = module.backup_bucket.bucket_name
-  desired_capacity        = var.asg_desired_capacity
-  fqdn                    = module.dns.fqdn
-  route53_zone_arn        = module.dns.zone_arn
-  route53_zone_id         = module.dns.zone_id
-  llm_framework           = var.llm_framework
-  llm_model               = var.llm_model
-  os_volume_size          = var.os_volume_size
-  model_volume_size       = var.model_volume_size
-  model_volume_iops       = var.model_volume_iops
-  model_volume_throughput = var.model_volume_throughput
-  openclaw_temperature    = var.openclaw_temperature
-  openclaw_max_tokens     = var.openclaw_max_tokens
-  tensor_parallel_override = var.tensor_parallel_override
-  use_spot                = var.use_spot
-  # vLLM-specific variables (safe to pass even for Ollama)
-  vllm_quantization   = var.vllm_quantization
-  vllm_dtype          = var.vllm_dtype
-  vllm_kv_cache_dtype = var.vllm_kv_cache_dtype
-  vllm_enforce_eager  = var.vllm_enforce_eager
-
-  tags = var.tags
-}
-
-module "ecr_cache" {
-  source = "./modules/ecr_pull_through"
-
-  dockerhub_ecr_repository_prefix = var.dockerhub_ecr_repository_prefix
-  dockerhub_upstream_registry_url = var.dockerhub_upstream_registry_url
-  dockerhub_username = var.dockerhub_username
-  dockerhub_password = var.dockerhub_password # Marked sensitive
-  github_ecr_repository_prefix = var.github_ecr_repository_prefix
-  github_upstream_registry_url = var.github_upstream_registry_url
-  github_username = var.github_username
-  github_password = var.github_password # Marked sensitive
-
-  tags = var.tags
-}
-
-# Private hosted zone only. The A record itself is created by the instance
-# userdata in ec2-spot-llm-stack, using the fqdn output below.
-module "dns" {
-  source = "./modules/platform/private-dns-zone"
-
-  zone_name   = var.zone_name
-  record_name = var.dns_name
-  vpc_id      = module.vpc.vpc_id
-
-  tags = var.tags
-}
-
-# RAG database + Bedrock Knowledge Base.
+# platform/documents-bucket/main.tf
 #
-# Wired to the private app subnets, so 'enable_database_subnets' is NOT
-# required for this module; that variable only controls the dedicated
-# database subnets in modules/vpc.
+# S3 bucket holding the source documents for a Bedrock Knowledge Base.
 #
-# The subnet list must span at least two AZs for aws_db_subnet_group to
-# succeed. The az_count >= 2 guard in modules/vpc only covers the case where
-# enable_database_subnets is true, so this module relies on the defaults.
-module "aurora_postgres_bedrock_knowledge_base" {
-  source = "./modules/aurora-postgres-bedrock-knowledge-base"
+# Deliberately separate from the knowledge base module. The corpus and the
+# vector store have very different durability requirements: rebuilding the
+# Aurora cluster (engine upgrade, vector dimension migration, AZ change) must
+# never risk the documents. Vectors are recomputable from documents;
+# documents usually are not.
+#
+# This module knows nothing about Bedrock. The data source resource lives in
+# modules/aurora-postgres-bedrock-knowledge-base, which receives this
+# bucket's ARN as an input.
+#
+# No bucket policy is attached. Access is granted to the Bedrock execution
+# role via its own IAM policy, scoped to this bucket's ARN.
 
-  project                 = var.project
-  environment             = var.environment
-  aws_region              = var.aws_region
-  vpc_id                  = module.vpc.vpc_id
-  subnet_ids              = module.vpc.private_subnets
-  min_capacity            = var.aurora_postgres_min_acus
-  max_capacity            = var.aurora_postgres_max_acus
-  engine_version          = var.aurora_postgres_engine_ver
-  embedding_model_id      = var.embedding_model_id
+data "aws_caller_identity" "current" {}
 
-  # Vector width. Null means "the model's default", which is the safe path.
-  # An explicit value is validated against the model's supported dimensions
-  # at plan time; see modules/aurora-postgres-bedrock-knowledge-base/main.tf.
-  vector_dimension           = var.aurora_postgres_vector_dimension
-  embedding_model_dimensions = var.aurora_postgres_embedding_model_dimensions
+resource "aws_s3_bucket" "documents" {
+  bucket = "${var.project}-${var.environment}-documents-${var.aws_region}-${data.aws_caller_identity.current.account_id}"
 
-  # Without at least one source the RAG security group ends up with no
-  # ingress rules at all. The LLM app tier is the only in-VPC consumer, so
-  # allow it on 5432. Bedrock itself reaches the cluster through the RDS Data
-  # API (enable_http_endpoint) and does not depend on this rule.
-  allowed_security_group_ids = [
-    module.security_groups.sg_app.security_group_id,
-  ]
+  tags = merge(var.tags, {
+    Purpose = "Bedrock Knowledge Base source documents"
+  })
+}
 
-  #  allowed_cidr_blocks = var.allowed_cidr_blocks
-  #  database_name       = var.database_name
-  #  master_username     = var.master_username
+resource "aws_s3_bucket_public_access_block" "documents" {
+  bucket = aws_s3_bucket.documents.id
 
-  tags = var.tags
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_versioning" "documents" {
+  bucket = aws_s3_bucket.documents.id
+
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "documents" {
+  bucket = aws_s3_bucket.documents.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+
+  # Matches the userdata and model-cache buckets: suppresses the permanent
+  # diff the AWS provider produces for this resource.
+  lifecycle {
+    ignore_changes = [rule]
+  }
 }

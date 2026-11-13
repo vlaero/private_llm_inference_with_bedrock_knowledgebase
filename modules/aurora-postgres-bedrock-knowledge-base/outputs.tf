@@ -27,3 +27,8 @@ output "vector_dimension" {
   description = "Width of the bedrock_integration.bedrock_kb.vector column, resolved from var.vector_dimension or the embedding model's default. Any ingest job must send vectors of exactly this many dimensions."
   value       = local.vector_dimension
 }
+
+output "data_source_id" {
+  description = "ID of the S3 data source, or null when data_source_bucket_arn was not supplied. Pass to StartIngestionJob to synchronise documents."
+  value       = try(aws_bedrockagent_data_source.documents[0].data_source_id, null)
+}
