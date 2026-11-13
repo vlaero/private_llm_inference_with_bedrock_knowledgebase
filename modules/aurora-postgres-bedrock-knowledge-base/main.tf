@@ -283,6 +283,23 @@ resource "null_resource" "init_db_schema" {
     cluster_arn      = aws_rds_cluster.rag_db.arn
     database_name    = var.database_name
     vector_dimension = local.vector_dimension
+
+    # Bump this whenever the SQL in the provisioner below changes.
+    #
+    # The SQL body is not part of the trigger set, so editing it alone does
+    # NOT cause the provisioner to re-run: Terraform sees an unchanged
+    # null_resource and skips it. That silently leaves the old schema in
+    # place and the same error on the next apply. Changing this value forces
+    # a replace, which re-executes every statement.
+    #
+    # All statements are idempotent (IF NOT EXISTS / no-op when already
+    # correct), so re-running is safe.
+    #
+    #   1 = initial schema: vector extension, schema, table, HNSW + metadata
+    #       GIN index.
+    #   2 = added the tsvector GIN index on the text field, required by
+    #       Bedrock's RDS storage backend ("chunk column must be indexed").
+    schema_version = "2"
   }
 
   provisioner "local-exec" {
@@ -354,6 +371,29 @@ resource "null_resource" "init_db_schema" {
         --secret-arn "${aws_rds_cluster.rag_db.master_user_secret[0].secret_arn}" \
         --database "${var.database_name}" \
         --sql "CREATE INDEX IF NOT EXISTS bedrock_kb_metadata_idx ON bedrock_integration.bedrock_kb USING gin (metadata);"
+
+      # Full-text index on the text field. Required by Bedrock's RDS storage
+      # backend: CreateKnowledgeBase validates the table shape and rejects it
+      # with "chunk column must be indexed" without this. It is what the
+      # knowledge base uses for keyword (lexical) search alongside the HNSW
+      # vector index.
+      #
+      # to_tsvector(regconfig, text) is IMMUTABLE when the first argument is a
+      # constant, which is what makes it indexable — the one-argument
+      # to_tsvector(text) is STABLE and cannot be indexed.
+      #
+      # 'simple' deliberately: it performs no stemming and no stop-word
+      # removal, so identifiers, model names and code fragments survive
+      # intact. The config is part of the index expression, so switching to
+      # 'english' later requires dropping and recreating this index (and
+      # bumping schema_version) — IF NOT EXISTS keys on the index name, so a
+      # changed expression under the same name would be silently ignored.
+      aws rds-data execute-statement \
+        --region "${var.aws_region}" \
+        --resource-arn "${aws_rds_cluster.rag_db.arn}" \
+        --secret-arn "${aws_rds_cluster.rag_db.master_user_secret[0].secret_arn}" \
+        --database "${var.database_name}" \
+        --sql "CREATE INDEX IF NOT EXISTS bedrock_kb_chunk_tsv_idx ON bedrock_integration.bedrock_kb USING gin (to_tsvector('simple', chunk));"
     EOF
   }
 
@@ -401,6 +441,10 @@ resource "aws_bedrockagent_knowledge_base" "rag_kb" {
   # assumes the role and fails with an authorisation error. This dependency is
   # what makes the rds:DescribeDBClusters / DescribeDBInstances grants take
   # effect before CreateKnowledgeBase validates the storage configuration.
+  #
+  # init_db_schema is also a dependency because Bedrock validates the table
+  # shape itself: the vector column, the primary key, the metadata column and
+  # the tsvector index over the text field must all exist first.
   depends_on = [
     null_resource.init_db_schema,
     aws_iam_role_policy.bedrock_execution_policy,
