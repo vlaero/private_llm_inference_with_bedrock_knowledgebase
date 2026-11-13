@@ -186,7 +186,7 @@ module "aurora_postgres_bedrock_knowledge_base" {
   environment             = var.environment
   aws_region              = var.aws_region
   vpc_id                  = module.vpc.vpc_id
-  subnet_ids              = module.vpc.private_subnets
+  subnet_ids              = module.vpc.database_subnets
   min_capacity            = var.aurora_postgres_min_acus
   max_capacity            = var.aurora_postgres_max_acus
   engine_version          = var.aurora_postgres_engine_ver
