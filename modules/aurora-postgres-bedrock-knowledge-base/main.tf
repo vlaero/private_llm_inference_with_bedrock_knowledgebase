@@ -352,6 +352,11 @@ resource "aws_bedrockagent_knowledge_base" "rag_kb" {
 # make the ingestion schedule a Terraform concern, and documents arrive on
 # their own timetable. Trigger it from the upload side (for example an S3
 # event notification) or manually via the CLI.
+#
+# Note: this resource does not accept `tags` in the pinned AWS provider
+# version. Tagging it would require a provider upgrade, and the
+# default_tags block in the root provider config (if present) already
+# applies to it.
 resource "aws_bedrockagent_data_source" "documents" {
   count = var.data_source_bucket_arn == null ? 0 : 1
 
@@ -371,6 +376,4 @@ resource "aws_bedrockagent_data_source" "documents" {
     null_resource.init_db_schema,
     aws_iam_role_policy.bedrock_execution_policy,
   ]
-
-  tags = var.tags
 }
