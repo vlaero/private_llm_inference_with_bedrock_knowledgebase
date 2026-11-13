@@ -84,9 +84,10 @@ resource "terraform_data" "validate_data_source_config" {
 
 # Execution role for the Bedrock Knowledge Base. This is the single role the
 # service assumes: it needs to invoke the embedding model, read the source
-# document bucket, read the RDS-managed master user secret, and call the RDS
-# Data API to write vectors. There is no separate connection role — the RDS
-# storage backend has no `primary_role_arn` argument; it uses this role.
+# document bucket, read the RDS-managed master user secret, call the RDS Data
+# API to write vectors, and describe the cluster and its instances. There is
+# no separate connection role — the RDS storage backend has no
+# `primary_role_arn` argument; it uses this role.
 resource "aws_iam_role" "bedrock_execution" {
   name = "${var.project}-${var.environment}-bedrock-kb-execution-role"
 
@@ -135,6 +136,30 @@ resource "aws_iam_role_policy" "bedrock_execution_policy" {
             "secretsmanager:DescribeSecret"
           ]
           Resource = [aws_rds_cluster.rag_db.master_user_secret[0].secret_arn]
+        },
+        {
+          # Control-plane read access. Bedrock validates the rds_configuration
+          # block during CreateKnowledgeBase by assuming this role and calling
+          # the RDS describe APIs; without these the create fails with
+          # "no identity-based policy allows the action rds:DescribeDBClusters"
+          # even though the Data API write path is already permitted below.
+          #
+          # Both actions are read-only. DescribeDBClusters is authorised
+          # against the cluster ARN; DescribeDBInstances against the instance
+          # ARN. The instance is included because Bedrock resolves the writer
+          # instance in the same validation pass, so granting only the
+          # cluster action tends to surface the instance one on the next
+          # attempt.
+          Sid    = "AllowRDSClusterDescribe"
+          Effect = "Allow"
+          Action = [
+            "rds:DescribeDBClusters",
+            "rds:DescribeDBInstances"
+          ]
+          Resource = [
+            aws_rds_cluster.rag_db.arn,
+            aws_rds_cluster_instance.rag_instance.arn
+          ]
         },
         {
           Sid    = "AllowRDSServerlessDataAPI"
@@ -373,7 +398,9 @@ resource "aws_bedrockagent_knowledge_base" "rag_kb" {
   }
 
   # The execution role and its policy must exist before creation, or Bedrock
-  # assumes the role and fails with an authorisation error.
+  # assumes the role and fails with an authorisation error. This dependency is
+  # what makes the rds:DescribeDBClusters / DescribeDBInstances grants take
+  # effect before CreateKnowledgeBase validates the storage configuration.
   depends_on = [
     null_resource.init_db_schema,
     aws_iam_role_policy.bedrock_execution_policy,
