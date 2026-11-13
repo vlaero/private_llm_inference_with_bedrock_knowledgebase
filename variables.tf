@@ -105,15 +105,45 @@ variable "public_subnets" {
 }
 
 variable "private_app_subnets" {
-  description = "CIDR blocks for application tier private subnets"
+  description = "CIDR blocks for application tier private subnets. The ASG launches into these subnets and the interface VPC endpoints attach to them, so at least two entries are required."
   type        = list(string)
   default     = ["10.0.11.0/24", "10.0.12.0/24", "10.0.13.0/24"]
+
+  validation {
+    # Two AZs with a single app subnet CIDR is silently single-AZ for the app
+    # tier: the VPC spans two AZs, but the ASG instances and every interface
+    # endpoint land in the first one only. The azs / az_count minimums cannot
+    # catch this, because they govern how many AZs the VPC declares rather
+    # than how many subnets each tier actually gets.
+    #
+    # This is a floor of 2, not a ceiling. Keep the list length at or below
+    # the number of AZs actually selected (min(az_count, length(azs))): the
+    # upstream VPC module maps CIDR index to AZ index, so more subnets than
+    # AZs is the combination to avoid.
+    condition     = length(var.private_app_subnets) >= 2
+    error_message = "private_app_subnets must contain at least 2 CIDRs. The ASG launches into these subnets and the interface VPC endpoints attach to them, so a single entry puts the whole app tier in one AZ even though the VPC spans two. Got ${length(var.private_app_subnets)}."
+  }
 }
 
 variable "private_db_subnets" {
   description = "CIDR blocks for database tier private subnets. The RAG Aurora cluster is deployed here, so this must contain at least two entries in two different AZs."
   type        = list(string)
   default     = ["10.0.21.0/24", "10.0.22.0/24", "10.0.23.0/24"]
+
+  validation {
+    # Gated on enable_database_subnets because the CIDR list is ignored
+    # entirely when no database subnets are created — modules/vpc passes [] as
+    # database_subnets — so failing on it there would report an error about
+    # configuration nothing reads.
+    #
+    # The ungated form of the same rule lives in modules/vpc/main.tf as the
+    # validate_db_subnets precondition, which is still required because that
+    # module is usable on its own. Duplication here is layering, not drift:
+    # this one reports against the variable you edited, that one protects
+    # direct module consumers.
+    condition     = !var.enable_database_subnets || length(var.private_db_subnets) >= 2
+    error_message = "private_db_subnets must contain at least 2 CIDRs, because the RAG Aurora cluster is deployed into these subnets and aws_db_subnet_group requires two subnets in two different AZs. Got ${length(var.private_db_subnets)}."
+  }
 }
 
 variable "enable_nat_gateway" {

@@ -389,6 +389,25 @@ resource "aws_launch_template" "spot" {
     Name = "${var.project}-${var.environment}-spot"
   })
 
+  # The userdata objects are written by this same apply, and an instance only
+  # needs them at boot. Nothing in the implicit graph orders the uploads
+  # before the launch template: the templatefile() call above reads only
+  # aws_s3_bucket.userdata.id, which is known as soon as the bucket exists,
+  # before any object has been written. On a first apply with a live
+  # desired_capacity the ASG could therefore launch an instance whose
+  # bootstrap-userdata.sh finds an empty bucket.
+  #
+  # All three objects are listed rather than just local.userdata_file,
+  # because which one is used is per-deployment configuration: an ASG scaling
+  # event following an llm_framework change must not outrun the newly
+  # selected object either. This is an ordering constraint only — it changes
+  # no attribute, so it forces no replacement and adds no plan diff.
+  depends_on = [
+    aws_s3_object.userdata_sh,
+    aws_s3_object.userdata_vllm,
+    aws_s3_object.userdata_vllm_neuron,
+  ]
+
   lifecycle { create_before_destroy = true }
 }
 
