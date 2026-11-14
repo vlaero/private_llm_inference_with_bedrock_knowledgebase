@@ -1,0 +1,160 @@
+# D2 companion to README.d/02-architecture.mmd.
+
+#
+
+# This is NOT consumed by README.build.sh. GitHub, GitLab, the VS Code
+
+# preview and most Markdown viewers render mermaid fences natively but do
+
+# not render D2, so the README keeps the Mermaid version and this file is
+
+# for contexts where D2 is available: a docs site, a PDF, a slide deck, or a
+
+# rendered SVG committed back into the README.
+
+#
+
+# Render with ./render.sh, or directly:
+
+#
+
+#   d2 --layout=elk architecture.d2 architecture.svg
+
+#
+
+# Differences from the Mermaid version are cosmetic only: the same nodes,
+
+# the same edges, the same directions. Semantic shapes carry real meaning
+
+# here - cylinders for the four stores, a cloud for the IGW, a person for
+
+# the operator.
+
+
+
+vars: {
+
+  d2-config: {
+
+    layout-engine: elk
+
+  }
+
+}
+
+
+
+direction: down
+
+
+
+operator: "Operator or client" {
+
+  shape: person
+
+}
+
+
+
+route53: "Route 53 private zone"
+
+
+
+vpc: "VPC" {
+
+  igw: "Internet Gateway" {
+
+    shape: cloud
+
+  }
+
+  nat: "NAT Gateway on persistent EIP"
+
+  asg: "Spot ASG - vLLM or Ollama"
+
+  vpce: "Interface VPC endpoints"
+
+  aurora: "Aurora PostgreSQL Serverless v2 - pgvector" {
+
+    shape: cylinder
+
+  }
+
+}
+
+
+
+ecr: "ECR pull-through cache"
+
+
+
+sm: "Secrets Manager - registry credentials" {
+
+  shape: cylinder
+
+}
+
+
+
+kb: "Bedrock Knowledge Base"
+
+
+
+docs: "S3 documents" {
+
+  shape: cylinder
+
+}
+
+
+
+ud: "S3 userdata" {
+
+  shape: cylinder
+
+}
+
+
+
+mc: "S3 model cache" {
+
+  shape: cylinder
+
+}
+
+
+
+bk: "S3 state backup" {
+
+  shape: cylinder
+
+}
+
+
+
+operator -> route53: "resolve FQDN"
+
+route53 -> asg: "A record"
+
+asg -> vpce: "image pull 443"
+
+vpce -> ecr
+
+ecr -> sm: "GetSecretValue"
+
+asg -> aurora: "TCP 5432"
+
+kb -> aurora: "vectors via Data API"
+
+kb -> docs: "read documents"
+
+asg -> ud: "boot script"
+
+asg -> mc: "model weights"
+
+asg -> bk: "instance state"
+
+asg -> nat: "private egress"
+
+nat -> igw
+
