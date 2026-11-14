@@ -20,7 +20,7 @@ model endpoint is published in a **private Route 53 zone**.
 | RAG store | `modules/aurora-postgres-bedrock-knowledge-base` | Aurora Serverless v2, pgvector, schema bootstrap via RDS Data API |
 | Retrieval | `modules/aurora-postgres-bedrock-knowledge-base` | Knowledge Base (RDS backend) + S3 data source |
 | Documents | `modules/platform/documents-bucket` | Source documents, deliberately outside the cluster |
-| Naming | `modules/platform/private-dns-zone` | Private zone; the A record is written by instance userdata |
+| Naming | `modules/platform/private-dns-zone` | Private zone only; the A record is written by instance userdata |
 
 There is **no ALB** here. `alb_security_group_id` is exported for a caller that
 wants to add one.
@@ -61,18 +61,27 @@ flowchart TB
   ASG -->|"egress"| NAT
 ~~~
 
-Interface endpoints live in the private app subnets. The S3 and DynamoDB gateway
-endpoints attach to the private route tables instead. Aurora sits in the database
-subnets and is reached by the app tier over the local VPC route on 5432.
+Interface endpoints attach to the private **app** subnets. The S3 gateway
+endpoint — and DynamoDB, if you enable it — attaches to the private route tables
+instead, so on a default apply there is exactly one gateway endpoint. Aurora
+sits in the database subnets and is reached by the app tier over the local VPC
+route on 5432.
 
 ## Boot sequence
 
 The launch template ships only `bootstrap-userdata.sh`, templated with three
-values: userdata bucket, object key, region. That script fetches the real
-workload script from S3 with a retry loop (10 attempts, backoff of
-attempt x 5 seconds, about 225 seconds total) and then executes it. The retry
-matters because the launch template reads only the bucket id, so nothing orders
-it after the object uploads on a first apply.
+values: userdata bucket, object key, region. Everything else is baked into the
+fetched script at upload time. The bootstrap copies the selected script from S3
+into `/tmp` and `exec`s it.
+
+Two independent guards make a first apply safe:
+
+- `aws_launch_template.spot` declares `depends_on` on all three
+  `aws_s3_object` resources, because `templatefile()` only reads
+  `aws_s3_bucket.userdata.id`, which resolves before any object is written.
+- The fetch retries up to 10 times, sleeping `attempt x 5` seconds — about 225
+  seconds total. This covers transient S3 errors and any ordering the graph
+  cannot express, which `depends_on` alone does not.
 
 The script chosen is decided at plan time:
 
@@ -150,10 +159,11 @@ local.azs       = var.use_az_count ? data.aws_availability_zones.available.names
 local.final_azs = slice(local.azs, 0, min(var.az_count, length(local.azs)))
 ~~~
 
-Two consequences worth knowing:
+Three consequences worth knowing:
 
 - `az_count` caps the list even when `use_az_count = false`. Three entries in `azs` with `az_count = 2` silently deploys two AZs.
 - `use_az_count = true` ignores `azs` entirely.
+- The root `azs` validation only requires one entry. The real two-AZ floor for the database tier comes from `validate_db_subnets` in `modules/vpc`, not from the root variable.
 
 Subnet minimums are checked twice: in root `variables.tf` for `private_app_subnets`
 (always 2+) and `private_db_subnets` (2+ while `enable_database_subnets` is true),
@@ -208,6 +218,8 @@ wholesale rather than merged key by key. Old per-endpoint flags such as
 | `os_volume_size`, `model_volume_size` | 40, 40 | gp3 sizes in GiB |
 | `model_volume_iops`, `model_volume_throughput` | 12000, 500 | gp3 tuning for /dev/sdf |
 | `vllm_quantization`, `vllm_dtype`, `vllm_kv_cache_dtype`, `vllm_enforce_eager` | "", float16, auto, false | Ignored for Ollama |
+| `tensor_parallel_override` | none | Overrides autodetected tensor parallelism on the Neuron path |
+| `openclaw_temperature`, `openclaw_max_tokens` | 0.2, 2048 | OpenClaw generation settings |
 | `ami_name_filter`, `ami_architecture` | AL2023 6.18 arm64, arm64 | Base image |
 | `aurora_postgres_min_acus`, `aurora_postgres_max_acus` | 0.5, 2 | Serverless v2 bounds; validated |
 | `aurora_postgres_engine_ver` | 18.6 | Region-specific; verify with describe-db-engine-versions |
@@ -232,7 +244,7 @@ credentials. Both passwords are marked sensitive.
 | `alb_security_group_id`, `app_security_group_id`, `vpc_endpoint_security_group_id` | Security groups |
 | `rag_db_security_group_id`, `rag_cluster_endpoint`, `rag_master_secret_arn`, `rag_vector_dimension` | Aurora |
 | `knowledge_base_id`, `knowledge_base_data_source_id` | Bedrock |
-| `private_zone_id`, `private_zone_name`, `llm_fqdn` | DNS |
+| `private_zone_id`, `private_zone_name`, `llm_fqdn` | DNS; `llm_fqdn` is computed, no record is created by the module |
 | `nat_eip`, `nat_eip_allocation_id` | Declared in `eip.tf`, not `outputs.tf` |
 
 ## Security groups
@@ -244,11 +256,25 @@ credentials. Both passwords are marked sensitive.
                                                 +-> endpoints (endpoint SG source rule)
 ~~~
 
-- `sg_alb` is attached to nothing; it exists so a caller adding an ALB inherits a working rule set.
+- `sg_alb` allows `0.0.0.0/0` on `llm_port` and is attached to nothing. It exists so a caller adding an ALB inherits a working rule set; until something is attached, no public ingress exists.
 - `sg_app` has exactly one ingress rule, sourced from `sg_alb`. No CIDR ingress.
 - `sg_app` must be listed in `source_security_group_ids` on the endpoint SG. A new workload added without that entry has its endpoint traffic silently dropped.
 - The Aurora SG is not registered on the endpoint SG; Bedrock reaches the cluster AWS-side via the Data API.
 - No port 22 ingress exists anywhere. Use Session Manager.
+
+## Plan-time validators
+
+Five `terraform_data` resources turn configuration mistakes into preconditions
+rather than apply-time failures. Their messages are the fastest way to identify
+what you got wrong:
+
+| Resource | Enforces |
+|---|---|
+| `validate_db_subnets` (`modules/vpc`) | At least 2 AZs and 2 `private_db_subnets` when database subnets are enabled |
+| `validate_vpc_endpoints` (`modules/vpc-endpoints`) | Known override keys, gateway endpoints have route tables, interface endpoints have subnets, no `private_dns` on gateway, valid type |
+| `validate_vpc_endpoints_sg` (`modules/platform/vpc-endpoints-sg`) | No duplicate source SG ids; port in 1-65535 |
+| `validate_vector_dimension` (Aurora) | Model present in the dimension catalogue; chosen width is one the model can emit; width within 1-2000 |
+| `validate_data_source_config` (Aurora) | `create_data_source = true` implies `data_source_bucket_arn` is set |
 
 ## Critical constraints
 
@@ -263,12 +289,13 @@ credentials. Both passwords are marked sensitive.
 9. **IMDS is required with hop limit 2.** Narrowing the hop limit breaks the in-container ECR credential path.
 10. **Userdata ETags are not content hashes.** They derive from `jsonencode(local.userdata_vars)`, so `tofu plan` is the authority after editing a script.
 11. **Running instances never re-run userdata.** The ASG tracks `latest_version`, so changes affect only later launches.
-12. **`create_data_source` gates the data source, not the bucket ARN**, because a sibling-module bucket ARN is unknown at plan time and count rejects unknowns.
+12. **`create_data_source` gates the data source, not the bucket ARN**, because a sibling-module bucket ARN is unknown at plan time and count rejects unknowns. The root passes a literal `true`.
 13. **`vector_dimension` must match what the model emits.** Knowledge Bases does not pass the `dimensions` parameter, so Titan v2 always ingests at 1024. The HNSW index caps the column at 2000.
 14. **`engine_version` must stay a string.** The instance reads it from the variable, not the computed cluster attribute, to avoid inconsistent final plan.
 15. **Editing the `init_db_schema` SQL does not re-run it.** Bump `schema_version` (currently 2) on every SQL change.
 16. **The Bedrock role needs `rds:DescribeDBClusters` and `rds:DescribeDBInstances`**, not just Data API writes, or CreateKnowledgeBase fails validation.
 17. **The documents bucket stays outside the Aurora module.** Documents survive cluster rebuilds; vectors are recomputable.
+18. **The Route 53 IAM policy is conditional.** It is created only when `route53_zone_arn` is non-null, because an IAM resource policy with a null `Resource` fails validation. With no private zone configured the instance has no permission to write a record, which is the correct behaviour.
 
 ## ECR pull-through cache
 
@@ -339,23 +366,26 @@ Neuron path is still vLLM so it is also 8000.
 
 | Symptom | Likely cause |
 |---|---|
-| Invalid count argument on the data source | `create_data_source` is unknown at plan time; it must be a literal boolean |
-| Unknown VPC endpoint keys | Typo in `vpc_endpoints`; check the catalogue |
-| Could not find private service | An endpoint is enabled that is not published in the region |
+| `create_data_source = true requires data_source_bucket_arn to be set` | The precondition fired; pass the documents bucket ARN |
+| `No dimension catalogue entry for embedding model` | `embedding_model_id` is not in the built-in list and `aurora_postgres_embedding_model_dimensions` does not add it |
+| `vector_dimension N is not supported by` | The width is not one the model can emit. Omit it to use the model default |
+| `Unknown VPC endpoint keys` | Typo in `vpc_endpoints`; check the catalogue |
+| `Could not find private service` | An endpoint is enabled that is not published in the region |
+| `source_security_group_ids contains duplicates` | The same SG id is listed twice on the endpoint SG |
 | Instance cannot reach S3 or ECR | Its SG is missing from the endpoint SG sources, or the endpoint is off |
-| Failed to download s3 object after 10 attempts | Userdata bucket empty or unreachable; check the three aws_s3_object resources applied |
+| `Failed to download s3://... after 10 attempts` | Userdata bucket empty or unreachable; confirm the three `aws_s3_object` resources applied |
 | Second environment fails creating an ECR secret | Fixed secret names; use a separate account or region |
 | Secret already scheduled for deletion | Destroy within the 30-day window; force-delete or wait |
 | Pull-through rule fails first, succeeds on retry | `depends_on` no longer lists the policy and secret version |
 | Vector-dimension mismatch on ingest | `vector_dimension` is below what the model emits; reset to null |
-| chunk column must be indexed | `init_db_schema` did not run, or `schema_version` was not bumped |
-| no identity-based policy allows rds:DescribeDBClusters | Re-apply so the cluster exists before the policy check |
+| `chunk column must be indexed` | `init_db_schema` did not run, or `schema_version` was not bumped |
+| `no identity-based policy allows rds:DescribeDBClusters` | Bedrock validated the storage config before the policy landed; re-apply |
 | Changing desired capacity does nothing | Expected; the ASG ignores it after creation |
 | Launch template change has no effect on running instances | Expected; userdata runs once per boot |
 | Cannot SSH | No port 22 ingress; use Session Manager |
 | Fewer AZs than expected | `az_count` truncates `azs` |
 | Plan replaces the NAT EIP | `external_nat_ip_ids` toggled between empty and non-empty |
-| private_db_subnets must contain at least 2 CIDRs | Add a CIDR; disabling database subnets is not a valid workaround |
+| `private_db_subnets must contain at least 2 CIDRs` | Add a CIDR; disabling database subnets is not a valid workaround |
 
 ## Teardown
 
@@ -363,7 +393,12 @@ Neuron path is still vLLM so it is also 8000.
 tofu destroy -var-file=dev.tfvars
 ~~~
 
-Aurora keeps a final snapshot depending on module settings; delete it manually in
-a throwaway environment. The persistent NAT EIP is released on destroy despite
-being stable across applies. The pull-through secrets enter a 30-day recovery
-window, which blocks an immediate re-apply.
+**There is no final snapshot.** `aws_rds_cluster.rag_db` sets
+`skip_final_snapshot = true` unconditionally and no variable overrides it, so
+destroying the stack permanently discards the vectors and any documents the
+knowledge base has ingested. Export the documents bucket and re-ingest if you
+need the corpus afterwards.
+
+The persistent NAT EIP is released on destroy despite being stable across
+applies. The pull-through secrets enter a 30-day recovery window, which blocks
+an immediate re-apply.
