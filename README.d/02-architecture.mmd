@@ -1,0 +1,33 @@
+flowchart TB
+  Op["Operator or client"]
+  R53["Route 53 private zone"]
+
+  subgraph VPC["VPC"]
+    IGW["Internet Gateway"]
+    NAT["NAT Gateway on persistent EIP"]
+    ASG["Spot ASG - vLLM or Ollama"]
+    VPCE["Interface VPC endpoints"]
+    Aurora["Aurora PostgreSQL Serverless v2 - pgvector"]
+  end
+
+  ECR["ECR pull-through cache"]
+  SM["Secrets Manager - registry credentials"]
+  KB["Bedrock Knowledge Base"]
+  Docs["S3 documents"]
+  UD["S3 userdata"]
+  MC["S3 model cache"]
+  BK["S3 state backup"]
+
+  Op -->|"resolve FQDN"| R53
+  R53 -->|"A record"| ASG
+  ASG -->|"image pull 443"| VPCE
+  VPCE --> ECR
+  ECR -->|"GetSecretValue"| SM
+  ASG -->|"TCP 5432"| Aurora
+  KB -->|"vectors via Data API"| Aurora
+  KB -->|"read documents"| Docs
+  ASG -->|"boot script"| UD
+  ASG -->|"model weights"| MC
+  ASG -->|"instance state"| BK
+  ASG -->|"private egress"| NAT
+  NAT --> IGW
