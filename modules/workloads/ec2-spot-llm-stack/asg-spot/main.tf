@@ -339,7 +339,8 @@ resource "aws_iam_instance_profile" "spot" {
 resource "aws_launch_template" "spot" {
   name_prefix = "${var.project}-${var.environment}-"
   image_id    = data.aws_ami.amazon_linux_2023.id
-  key_name    = var.key_name
+  # Thi sis an optional parameter.  Removing it in order to increase security and recuce attack surface.  TCP port 22 ingress to the instance is not open in any case.
+  #  key_name    = var.key_name
 
   iam_instance_profile { name = aws_iam_instance_profile.spot.name }
 
