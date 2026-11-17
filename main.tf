@@ -170,6 +170,16 @@ module "documents_bucket" {
   tags = var.tags
 }
 
+module "evaluation_results_bucket" {
+  source = "./modules/platform/evaluation-results-bucket"
+
+  project     = var.project
+  environment = var.environment
+  aws_region  = var.aws_region
+
+  tags = var.tags
+}
+
 # RAG database + Bedrock Knowledge Base.
 #
 # Deployed into the dedicated database subnets so the vector store is network
@@ -242,6 +252,28 @@ module "aurora_postgres_bedrock_knowledge_base" {
   #  allowed_cidr_blocks = var.allowed_cidr_blocks
   #  database_name       = var.database_name
   #  master_username     = var.master_username
+
+  tags = var.tags
+}
+
+module "rag_pipeline" {
+  source = "./modules/rag-pipeline"
+
+  ingestion_bucket_name   = module.documents_bucket.bucket_id
+  enable_s3_trigger       = var.enable_documents_bucket_s3_trigger
+  batching_window_seconds = var.rag_pipeline_batching_window_seconds
+  lambda_batch_size       = var.rag_pipeline_lambda_batch_size
+  name_prefix             = var.rag_pipeline_name_prefix
+  knowledge_base_id       = module.aurora_postgres_bedrock_knowledge_base.knowledge_base_id
+  data_source_id          = module.aurora_postgres_bedrock_knowledge_base.data_source_id
+  golden_dataset_s3_uri   = var.golden_dataset_s3_uri
+  aws_region              = var.aws_region
+  results_bucket_arn      = module.evaluation_results_bucket.bucket_arn
+  results_prefix          = var.evaluation_results_bucket_folder
+  evaluation_model_id     = var.knowledge_base_evaluation_model_id
+  vpc_security_group_ids  = module.security_groups.sg_app.security_group_id
+  vpc_id                  = module.vpc.vpc_id
+  vpc_subnet_ids          = module.vpc.private_subnets  
 
   tags = var.tags
 }

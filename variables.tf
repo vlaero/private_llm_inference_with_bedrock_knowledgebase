@@ -417,6 +417,46 @@ variable "aurora_postgres_embedding_model_dimensions" {
   default     = {}
 }
 
+# === used by rag-pipeline module ===
+variable "enable_documents_bucket_s3_trigger" {
+  type        = bool
+  default     = true
+}
+
+variable "rag_pipeline_batching_window_seconds" {
+  type        = number
+  default     = 180   # 3 minutes
+}
+
+variable "rag_pipeline_lambda_batch_size" {
+  type        = number
+  default     = 100
+}
+
+variable "rag_pipeline_name_prefix" {
+  type        = string
+  default     = "rag-pipeline"
+}
+
+# check to see if this is needed, or if it can provided to the module argument in root's 'main.tf' as an output from another module
+#variable "rag_pipeline_state_machine_arn" {
+#  type        = string
+#  description = "ARN of the Step Functions state machine that runs ingest + evaluate"
+#}
+
+# check to see if this is needed, or if it can provided to the module argument in root's 'main.tf' as an output from another module
+variable "evaluation_results_bucket_folder" {
+  type        = string
+  default     = "evaluation-results"
+}
+
+variable "knowledge_base_evaluation_model_id" {
+  type        = string
+}
+
+
+# ======
+
 variable "tags" {
   description = "Common tags to apply to all resources"
   type        = map(string)

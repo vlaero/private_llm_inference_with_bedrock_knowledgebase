@@ -1,0 +1,105 @@
+{
+  "Comment": "Bedrock KB ingestion + evaluation pipeline",
+  "StartAt": "StartIngestionJob",
+  "States": {
+
+    "StartIngestionJob": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:bedrockagent:startIngestionJob",
+      "Parameters": {
+        "KnowledgeBaseId.$": "$.knowledge_base_id",
+        "DataSourceId.$": "$.data_source_id",
+        "Description": "Triggered by S3 document upload batch"
+      },
+      "ResultPath": "$.ingestion",
+      "Next": "WaitForIngestion",
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "IngestionFailed"
+        }
+      ]
+    },
+
+    "WaitForIngestion": {
+      "Type": "Wait",
+      "Seconds": 30,
+      "Next": "GetIngestionJob"
+    },
+
+    "GetIngestionJob": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:bedrockagent:getIngestionJob",
+      "Parameters": {
+        "KnowledgeBaseId.$": "$.knowledge_base_id",
+        "DataSourceId.$": "$.data_source_id",
+        "IngestionJobId.$": "$.ingestion.IngestionJob.IngestionJobId"
+      },
+      "ResultPath": "$.ingestion_status",
+      "Next": "CheckIngestionStatus"
+    },
+
+    "CheckIngestionStatus": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.ingestion_status.IngestionJob.Status",
+          "StringEquals": "COMPLETE",
+          "Next": "RunEvaluation"
+        },
+        {
+          "Variable": "$.ingestion_status.IngestionJob.Status",
+          "StringEquals": "FAILED",
+          "Next": "IngestionFailed"
+        },
+        {
+          "Variable": "$.ingestion_status.IngestionJob.Status",
+          "StringEquals": "STOPPED",
+          "Next": "IngestionFailed"
+        }
+      ],
+      "Default": "WaitForIngestion"
+    },
+
+    "RunEvaluation": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName.$": "$.evaluation_lambda_arn",
+        "Payload": {
+          "knowledge_base_id.$": "$.knowledge_base_id",
+          "data_source_id.$": "$.data_source_id",
+          "ingestion_job_id.$": "$.ingestion.IngestionJob.IngestionJobId",
+          "golden_dataset_uri.$": "$.golden_dataset_uri",
+          "results_prefix.$": "$.results_prefix"
+        }
+      },
+      "ResultPath": "$.evaluation",
+      "Next": "PipelineSucceeded",
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "EvaluationFailed"
+        }
+      ]
+    },
+
+    "PipelineSucceeded": {
+      "Type": "Succeed"
+    },
+
+    "IngestionFailed": {
+      "Type": "Fail",
+      "Error": "IngestionFailed",
+      "Cause": "Bedrock Knowledge Base ingestion job failed or was stopped"
+    },
+
+    "EvaluationFailed": {
+      "Type": "Fail",
+      "Error": "EvaluationFailed",
+      "Cause": "Evaluation Lambda failed"
+    }
+  }
+}
