@@ -281,10 +281,6 @@ module "rag_pipeline" {
   results_bucket_arn      = module.evaluation_results_bucket.bucket_arn
   results_prefix          = var.evaluation_results_bucket_folder
   evaluation_model_id     = var.knowledge_base_evaluation_model_id
-  # vpc_security_group_ids is list(string); module.security_groups.sg_app
-  # is the whole security-group module, and .security_group_id is a scalar.
-  # Without the brackets Terraform rejects the value as "string where list of
-  # string required".
   vpc_security_group_ids  = [module.security_groups.sg_app.security_group_id]
   vpc_id                  = module.vpc.vpc_id
   vpc_subnet_ids          = module.vpc.private_subnets
