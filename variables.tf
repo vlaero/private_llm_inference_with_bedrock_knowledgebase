@@ -438,13 +438,6 @@ variable "rag_pipeline_name_prefix" {
   default     = "rag-pipeline"
 }
 
-# check to see if this is needed, or if it can provided to the module argument in root's 'main.tf' as an output from another module
-#variable "rag_pipeline_state_machine_arn" {
-#  type        = string
-#  description = "ARN of the Step Functions state machine that runs ingest + evaluate"
-#}
-
-# check to see if this is needed, or if it can provided to the module argument in root's 'main.tf' as an output from another module
 variable "evaluation_results_bucket_folder" {
   type        = string
   default     = "evaluation-results"
@@ -452,8 +445,13 @@ variable "evaluation_results_bucket_folder" {
 
 variable "knowledge_base_evaluation_model_id" {
   type        = string
+  description = "Foundation model used by RetrieveAndGenerate. Either a bare model ID (e.g. amazon.nova-lite-v1:0) or, when the region requires it, a full cross-region inference-profile ARN (arn:aws:bedrock:<region>:<account>:inference-profile/<id>). The rag-pipeline module builds a foundation-model ARN when given a bare ID, and the IAM policy handles both forms."
 }
 
+variable "golden_dataset_s3_uri" {
+  description = "S3 URI of the JSONL golden dataset used to evaluate the Knowledge Base (e.g. s3://my-bucket/golden/eval.jsonl). The evaluation Lambda reads this object via s3:GetObject; the IAM policy is scoped to this exact object, so changing the URI changes the granted permissions."
+  type        = string
+}
 
 # ======
 

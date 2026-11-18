@@ -73,6 +73,16 @@ output "knowledge_base_data_source_id" {
   value       = module.aurora_postgres_bedrock_knowledge_base.data_source_id
 }
 
+# --- Ingest + evaluate pipeline ---
+# The state machine is created by the rag-pipeline module, so its ARN is an
+# output rather than an input. Expose it here so start-execution calls and
+# CloudWatch log navigation don't need `tofu state show`.
+
+output "rag_pipeline_state_machine_arn" {
+  description = "ARN of the ingest + evaluate Step Functions state machine. Start an execution against this to re-ingest and re-evaluate on demand."
+  value       = module.rag_pipeline.state_machine_arn
+}
+
 # --- Private DNS ---
 
 output "private_zone_id" {

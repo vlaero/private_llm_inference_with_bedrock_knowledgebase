@@ -256,6 +256,16 @@ module "aurora_postgres_bedrock_knowledge_base" {
   tags = var.tags
 }
 
+# Ingest + evaluate pipeline.
+#
+# The evaluate Lambda runs inside the private subnets under sg_app. Its egress
+# to S3 (gateway endpoint) is private, but its calls to
+# bedrock-agent-runtime:RetrieveAndGenerate currently egress via the NAT
+# gateway: the bedrock-agent-runtime interface endpoint is not published in
+# ap-southeast-4 (see the catalogue comment in modules/vpc-endpoints/main.tf).
+# That is a deliberate trade-off for now. Once AWS publishes the endpoint in
+# this region, add "bedrock_agent_runtime = true" to var.vpc_endpoints and
+# tighten the sg_app / endpoint-SG path — no code change is otherwise needed.
 module "rag_pipeline" {
   source = "./modules/rag-pipeline"
 
@@ -271,9 +281,13 @@ module "rag_pipeline" {
   results_bucket_arn      = module.evaluation_results_bucket.bucket_arn
   results_prefix          = var.evaluation_results_bucket_folder
   evaluation_model_id     = var.knowledge_base_evaluation_model_id
-  vpc_security_group_ids  = module.security_groups.sg_app.security_group_id
+  # vpc_security_group_ids is list(string); module.security_groups.sg_app
+  # is the whole security-group module, and .security_group_id is a scalar.
+  # Without the brackets Terraform rejects the value as "string where list of
+  # string required".
+  vpc_security_group_ids  = [module.security_groups.sg_app.security_group_id]
   vpc_id                  = module.vpc.vpc_id
-  vpc_subnet_ids          = module.vpc.private_subnets  
+  vpc_subnet_ids          = module.vpc.private_subnets
 
   tags = var.tags
 }
