@@ -1,0 +1,149 @@
+{
+  "Comment": "Bedrock KB ingestion + evaluation pipeline",
+  "StartAt": "StartIngestionJob",
+  "States": {
+
+    "StartIngestionJob": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:bedrockagent:startIngestionJob",
+      "Parameters": {
+        "KnowledgeBaseId": ${knowledge_base_id},
+        "DataSourceId": ${data_source_id},
+        "Description": "Triggered by S3 document upload batch"
+      },
+      "ResultPath": "$.ingestion",
+      "Retry": [
+        {
+          "Comment": "The knowledge base accepts only one concurrent ingestion job. A second upload batch fired while the first sync is still running hits ConflictException; back off and retry rather than failing the whole pipeline.",
+          "ErrorEquals": [
+            "BedrockAgent.ConflictException",
+            "BedrockAgent.ThrottlingException"
+          ],
+          "IntervalSeconds": 120,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "IngestionFailed"
+        }
+      ],
+      "Next": "WaitForIngestion"
+    },
+
+    "WaitForIngestion": {
+      "Type": "Wait",
+      "Seconds": 30,
+      "Next": "GetIngestionJob"
+    },
+
+    "GetIngestionJob": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:bedrockagent:getIngestionJob",
+      "Parameters": {
+        "KnowledgeBaseId": ${knowledge_base_id},
+        "DataSourceId": ${data_source_id},
+        "IngestionJobId.$": "$.ingestion.ingestionJob.ingestionJobId"
+      },
+      "ResultPath": "$.ingestion_status",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "BedrockAgent.ThrottlingException",
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "IngestionFailed"
+        }
+      ],
+      "Next": "CheckIngestionStatus"
+    },
+
+    "CheckIngestionStatus": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.ingestion_status.ingestionJob.status",
+          "StringEquals": "COMPLETE",
+          "Next": "RunEvaluation"
+        },
+        {
+          "Variable": "$.ingestion_status.ingestionJob.status",
+          "StringEquals": "FAILED",
+          "Next": "IngestionFailed"
+        },
+        {
+          "Variable": "$.ingestion_status.ingestionJob.status",
+          "StringEquals": "STOPPED",
+          "Next": "IngestionFailed"
+        }
+      ],
+      "Default": "WaitForIngestion"
+    },
+
+    "RunEvaluation": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": ${evaluation_lambda_arn},
+        "Payload": {
+          "knowledge_base_id": ${knowledge_base_id},
+          "data_source_id": ${data_source_id},
+          "golden_dataset_uri": ${golden_dataset_uri},
+          "results_prefix": ${results_prefix},
+          "ingestion_job_id.$": "$.ingestion.ingestionJob.ingestionJobId"
+        }
+      },
+      "ResultPath": "$.evaluation",
+      "Retry": [
+        {
+          "Comment": "Transient Lambda control-plane errors (throttling, cold start) should not fail the pipeline for every question in the golden dataset.",
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "EvaluationFailed"
+        }
+      ],
+      "Next": "PipelineSucceeded"
+    },
+
+    "PipelineSucceeded": {
+      "Type": "Succeed"
+    },
+
+    "IngestionFailed": {
+      "Type": "Fail",
+      "Error": "IngestionFailed",
+      "Cause": "Bedrock Knowledge Base ingestion job failed or was stopped"
+    },
+
+    "EvaluationFailed": {
+      "Type": "Fail",
+      "Error": "EvaluationFailed",
+      "Cause": "Evaluation Lambda failed"
+    }
+  }
+}

@@ -336,11 +336,15 @@ resource "aws_iam_role_policy" "sfn" {
 # expected in the execution input. Without this, every execution started from
 # SQS would arrive with only { trigger, object_keys, count } and the first
 # state would fail on a missing $.knowledge_base_id.
+#
+# The template file ends in .tftpl rather than .json so JSON linters do not
+# try to parse the un-rendered ${...} interpolation sites as JSON literals.
+# templatefile() does not care about the extension.
 resource "aws_sfn_state_machine" "ingest_evaluate" {
   name     = "${var.name_prefix}-ingest-evaluate"
   role_arn = aws_iam_role.sfn.arn
 
-  definition = templatefile("${path.module}/templates/ingest_evaluate.asl.json", {
+  definition = templatefile("${path.module}/templates/ingest_evaluate.asl.json.tftpl", {
     # jsonencode emits a valid JSON string literal (quoted and escaped), so a
     # value containing a quote or backslash cannot break the definition.
     knowledge_base_id     = jsonencode(var.knowledge_base_id)
