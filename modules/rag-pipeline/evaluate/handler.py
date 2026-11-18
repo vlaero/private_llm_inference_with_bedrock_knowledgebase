@@ -53,10 +53,13 @@ def retrieve_and_generate(question: str, knowledge_base_id: str) -> dict:
     output_text = response.get("output", {}).get("text", "")
     citations = response.get("citations", [])
 
+    # Only the two fields the caller reads are returned. The full response is
+    # large (it carries every retrieved chunk and its metadata), and holding
+    # it in a dict here for the lifetime of the loop iteration is the single
+    # largest allocation this handler makes; none of it is persisted.
     return {
         "generated_answer": output_text,
         "citations": citations,
-        "raw_response": response,       # useful while developing; remove later if too large
     }
 
 def simple_score(expected: str, generated: str) -> dict:
@@ -149,7 +152,11 @@ def handler(event, context):
     }
 
     # 4. Write results to S3
-    timestamp = datetime.datetime.utcnow().strftime("%Y%m%d-%H%M%S")
+    # datetime.timezone.utc rather than utcnow(): utcnow() is deprecated on
+    # Python 3.12+ because it produces a naive datetime whose tzinfo does not
+    # say UTC. The strftime format has no timezone component, so the rendered
+    # string is identical either way.
+    timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
     result_key = f"{results_prefix.rstrip('/')}/{timestamp}-ingestion-{ingestion_job_id}.json"
 
     output = {
@@ -168,7 +175,7 @@ def handler(event, context):
         Bucket=RESULTS_BUCKET,
         Key=result_key,
         Body=json.dumps(output, indent=2, default=str).encode("utf-8"),
-        ContentType = "application/json",
+        ContentType="application/json",
     )
 
     print(f"Wrote results to s3://{RESULTS_BUCKET}/{result_key}")

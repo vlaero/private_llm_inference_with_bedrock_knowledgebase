@@ -28,11 +28,44 @@ locals {
   )
 }
 
+# Dead-letter queue for messages that repeatedly fail processing.
+#
+# The start-pipeline Lambda returns a plain 200 or errors; it does not use
+# batchItemFailures, so a start_execution failure marks the whole batch as
+# failed and SQS redelivers it. Without a redrive target that loop continues
+# until message_retention_seconds on the main queue (24 h) elapses, at which
+# point the messages are silently discarded. With the redrive policy below,
+# each message parks here after ingestion_events has delivered it
+# maxReceiveCount times, where it is inspectable and replayable.
+#
+# 14 days is the SQS maximum for message_retention_seconds, chosen because
+# the only reason a message reaches this queue is that something needs a
+# human to look at it.
+resource "aws_sqs_queue" "ingestion_events_dlq" {
+  name                      = "${var.name_prefix}-kb-ingestion-events-dlq"
+  message_retention_seconds = 1209600  # 14 days
+  receive_wait_time_seconds = 20       # long polling for operator tooling
+
+  tags = {
+    Purpose = "Bedrock KB ingestion trigger dead-letter queue"
+  }
+}
+
 resource "aws_sqs_queue" "ingestion_events" {
   name                       = "${var.name_prefix}-kb-ingestion-events"
   visibility_timeout_seconds = 300          # longer than Lambda timeout
   message_retention_seconds  = 86400
   receive_wait_time_seconds  = 10           # long polling
+
+  # After maxReceiveCount failed receives SQS moves the message to the DLQ.
+  # The Lambda either returns 200 (batch considered successful, messages
+  # deleted) or the whole invocation errors (batch retried); the current
+  # handler never reports per-message failures, so 3 attempts is the point at
+  # which a batch that keeps failing should be parked rather than retried.
+  redrive_policy = jsonencode({
+    deadLetterTargetArn = aws_sqs_queue.ingestion_events_dlq.arn
+    maxReceiveCount     = 3
+  })
 
   tags = {
     Purpose = "Bedrock KB ingestion trigger buffer"
