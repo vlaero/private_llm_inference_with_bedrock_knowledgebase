@@ -1,0 +1,177 @@
+# terraform.tfvars.example
+#
+# Copy this file to terraform.tfvars and replace every REPLACE_WITH_*
+# placeholder. OpenTofu reads terraform.tfvars automatically when it sits next
+# to this module, so no -var-file flag is needed.
+#
+# Do not commit the real terraform.tfvars: it contains secrets (the GitHub and
+# Docker Hub PATs). Commit only this .example. The .gitignore in this repo
+# already excludes terraform.tfvars and keeps this file tracked.
+#
+# Alternatively, supply any value via an environment variable of the form
+# TF_VAR_<name>, e.g. export TF_VAR_dockerhub_password="dckr_pat_...".
+# Environment variables are the LOWEST-precedence source: any terraform.tfvars
+# entry wins over the matching TF_VAR_ variable.
+
+# =============================================================================
+# REQUIRED — no default exists in variables.tf
+#
+# `tofu plan` fails with "No value for required variable" for each of the six
+# entries below until a value is supplied. Every other variable in
+# variables.tf has a default and can be omitted from this file.
+# =============================================================================
+
+# --- ECR pull-through cache credentials --------------------------------------
+# Used by modules/ecr_pull_through to authenticate against Docker Hub and
+# GitHub Container Registry. The values are stored in Secrets Manager; the
+# ECR service is granted read access through a resource policy attached to
+# each secret.
+
+# Docker Hub: create a Personal Access Token at
+#   https://hub.docker.com/settings/security
+# A read-only token is sufficient — the cache pulls, it never pushes.
+dockerhub_username = "REPLACE_WITH_DOCKERHUB_USERNAME"
+dockerhub_password = "REPLACE_WITH_DOCKERHUB_PAT"
+
+# GitHub: create a Personal Access Token at
+#   https://github.com/settings/tokens
+# Requires at least the `read:packages` scope for GHCR.
+github_username = "REPLACE_WITH_GITHUB_USERNAME"
+github_password = "REPLACE_WITH_GITHUB_PAT"
+
+# --- Bedrock evaluation model ------------------------------------------------
+# Foundation model used by the evaluation Lambda's RetrieveAndGenerate call.
+# Two accepted forms:
+#
+#   1. Bare model ID. modules/rag-pipeline wraps it in a foundation-model ARN
+#      for the configured region:
+#          knowledge_base_evaluation_model_id = "amazon.nova-lite-v1:0"
+#
+#   2. Full cross-region inference-profile ARN, required in regions where the
+#      model is only invocable through a profile (common for Nova and Claude
+#      outside us-east-1 / us-west-2):
+#          knowledge_base_evaluation_model_id = "arn:aws:bedrock:ap-southeast-4:123456789012:inference-profile/apac.amazon.nova-lite-v1:0"
+#
+# The IAM policy handles both forms. If RetrieveAndGenerate fails at runtime
+# with AccessDenied from inside the VPC, switch from form 1 to form 2.
+# To list the profiles your account can use:
+#   aws bedrock list-inference-profiles --region ap-southeast-4
+knowledge_base_evaluation_model_id = "amazon.nova-lite-v1:0"
+
+# --- Golden evaluation dataset ----------------------------------------------
+# S3 URI of the JSONL file the evaluation Lambda reads.
+#
+# Each line is a JSON object with fields the handler understands:
+#   {"id": "...", "question": "...", "answer": "..."}
+#
+# The handler accepts "question" or "query" for the input, and "answer" or
+# "expected_answer" for the reference; "id" is optional and defaults to the
+# item's 1-based index. See modules/rag-pipeline/evaluate/handler.py for the
+# exact field handling.
+#
+# The URI must be s3://<bucket>/<key> — note the slash after the bucket. The
+# rag-pipeline module derives the object ARN from this string and grants
+# s3:GetObject on that object only, so a typo here will plan successfully but
+# fail at runtime with AccessDenied on the correctly-named bucket.
+#
+# Typically held in the documents bucket. Its name is exposed as
+# module.documents_bucket.bucket_id but is not currently printed by a root
+# output — get it with `tofu state show module.documents_bucket` or from the
+# AWS console. Any S3 bucket the evaluation role can be granted read access
+# to works.
+golden_dataset_s3_uri = "s3://REPLACE_WITH_DOCUMENTS_BUCKET/golden/eval.jsonl"
+
+# =============================================================================
+# STRONGLY RECOMMENDED — defaults exist, but you almost certainly want these
+#
+# Everything below is commented out to keep the example minimal. Uncomment and
+# adjust as needed. The default that applies when the line stays commented is
+# stated for each entry.
+# =============================================================================
+
+# --- AWS region --------------------------------------------------------------
+# Default: "ap-southeast-4".
+#
+# All resource names, ARNs, VPC endpoints and the private hosted zone are
+# scoped to this region. Verify the model and the Aurora engine version below
+# are available here before applying.
+# aws_region = "ap-southeast-4"
+
+# --- Private DNS -------------------------------------------------------------
+# Default: both null.
+#
+# module.dns creates a Route 53 private hosted zone. With zone_name = null the
+# LLM instance A record cannot be created and the endpoint is only reachable
+# by IP. Supply both to bring up the private zone and record.
+#
+# The dns_name becomes the A record's host label, e.g. "llm" resolves to
+# "llm.<zone_name>" from inside the VPC.
+# zone_name = "internal.example.com"
+# dns_name  = "llm"
+
+# --- VPC endpoint overrides --------------------------------------------------
+# Default: {} — only the default-on set is created (s3, ecr_api, ecr_dkr, ssm,
+# ssmmessages, logs).
+#
+# Set keys here to enable extra endpoints on top of the defaults. The full key
+# list is the catalogue in modules/vpc-endpoints/main.tf. Note that some
+# services are not published in every region (e.g. bedrock-agent-runtime is not
+# in ap-southeast-4) — enabling one of those fails at apply until AWS publishes
+# it.
+#
+# vpc_endpoints = {
+#   sts            = true
+#   kms            = true
+#   secretsmanager = true
+# }
+
+# --- Aurora PostgreSQL engine version ---------------------------------------
+# Default: "18.6".
+#
+# Engine versions are region-specific and not every minor release is available
+# everywhere. Verify before applying:
+#   aws rds describe-db-engine-versions \
+#       --engine aurora-postgresql --region ap-southeast-4 \
+#       --query 'DBEngineVersions[?Status==`available`].EngineVersion'
+# aurora_postgres_engine_ver = "18.6"
+
+# --- Embedding model ---------------------------------------------------------
+# Default: "amazon.titan-embed-text-v2:0".
+#
+# The width of bedrock_integration.bedrock_kb.vector is derived from this
+# model's default dimension (1024 for Titan v2). Changing this on a populated
+# cluster requires a manual migration: pgvector has no cast between vector
+# dimensions, and the schema step deliberately fails loudly rather than
+# silently keeping the old width in place.
+# embedding_model_id = "amazon.titan-embed-text-v2:0"
+
+# --- LLM workload ------------------------------------------------------------
+# llm_framework drives the port exposed by the security groups and applied to
+# the ALB target group: ollama -> 11434, vllm -> 8000.
+#
+# llm_framework = "ollama"
+# llm_model     = "qwen2.5-coder:7b"
+#
+# asg_desired_capacity = 1
+# use_spot             = true
+# asg_instance_types   = ["c8g.xlarge", "c6g.xlarge", "m6g.xlarge"]
+#
+# OpenClaw response tuning (applied to the served model):
+# openclaw_temperature = 0.2
+# openclaw_max_tokens  = 2048
+#
+# vLLM-specific (ignored when llm_framework = "ollama"):
+# vllm_quantization   = ""
+# vllm_dtype          = "float16"
+# vllm_kv_cache_dtype = "auto"
+# vllm_enforce_eager  = false
+
+# --- RAG pipeline knobs ------------------------------------------------------
+# enable_documents_bucket_s3_trigger   = true
+# rag_pipeline_name_prefix             = "rag-pipeline"
+# rag_pipeline_batching_window_seconds = 180
+# rag_pipeline_lambda_batch_size       = 100
+#
+# The key prefix for evaluation results. Should match the folder object
+# created in the results bucket by modules/platform/evaluation-results-bucket.
+# evaluation_results_bucket_folder = "evaluation-results"
