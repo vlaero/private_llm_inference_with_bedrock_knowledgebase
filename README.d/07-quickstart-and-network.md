@@ -1,6 +1,25 @@
 ## Quick start
 
+Six variables have no default and must be supplied:
+`dockerhub_username`, `dockerhub_password`, `github_username`,
+`github_password`, `knowledge_base_evaluation_model_id`,
+`golden_dataset_s3_uri`. `terraform.tfvars.example` documents each of them
+with placeholder values. Copy and fill in:
+
 ~~~bash
+cp terraform.tfvars.example terraform.tfvars
+# ... edit terraform.tfvars to remove the REPLACE_WITH_* placeholders
+tofu init
+tofu plan
+tofu apply
+~~~
+
+If you keep environment-specific variable files instead, use the example as
+a template for each:
+
+~~~bash
+cp terraform.tfvars.example dev.tfvars
+# ... edit dev.tfvars
 tofu init
 tofu plan  -var-file=dev.tfvars
 tofu apply -var-file=dev.tfvars
@@ -28,10 +47,17 @@ aurora_postgres_max_acus = 2.0
 
 dns_name  = "llm"
 zone_name = "example.com"
+
+# Required by the RAG pipeline module; the .example file has fuller comments.
+knowledge_base_evaluation_model_id = "amazon.nova-lite-v1:0"
+golden_dataset_s3_uri              = "s3://<documents-bucket>/golden/eval.jsonl"
 ~~~
 
-Registry credentials go in separately, for example as
-`TF_VAR_dockerhub_username` and the three matching variables.
+Registry credentials (`dockerhub_username`, `dockerhub_password`,
+`github_username`, `github_password`) are best supplied as
+`TF_VAR_<name>` env vars so they can be kept out of any file that is ever
+accidentally committed; the `.gitignore` excludes the committed-tfvars path
+either way.
 
 ## AZ selection
 

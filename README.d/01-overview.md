@@ -25,7 +25,25 @@ the model endpoint is published in a **private Route 53 zone**.
 | RAG store | `modules/aurora-postgres-bedrock-knowledge-base` | Aurora Serverless v2, pgvector, schema bootstrap via RDS Data API |
 | Retrieval | `modules/aurora-postgres-bedrock-knowledge-base` | Knowledge Base (RDS backend) plus an S3 data source |
 | Documents | `modules/platform/documents-bucket` | Source documents, deliberately outside the cluster |
+| Evaluation output | `modules/platform/evaluation-results-bucket` | Timestamped JSON evaluation results, separate from the documents corpus |
+| Ingest + evaluate | `modules/rag-pipeline` | S3 -> EventBridge -> SQS (+DLQ) -> Step Functions -> evaluate Lambda -> results bucket |
 | Naming | `modules/platform/private-dns-zone` | Private zone only; the A record is written by instance userdata |
 
 There is **no ALB** here. `alb_security_group_id` is exported for a caller that
 wants to add one.
+
+## The RAG data path
+
+Documents land in the documents bucket. An EventBridge rule fires on every
+`.pdf` upload and batches those events into an SQS queue (3-minute batching
+window). A short Lambda starts the ingest + evaluate state machine from that
+batch; the state machine calls `bedrock:StartIngestionJob` against the
+knowledge base, polls `GetIngestionJob` until the sync is `COMPLETE` (or fails
+the execution on `FAILED`), then invokes the evaluation Lambda.
+
+The evaluation Lambda loads a JSONL golden dataset from S3, runs each question
+through `bedrock-agent-runtime:RetrieveAndGenerate`, scores the answer, and
+writes a timestamped JSON to the evaluation-results bucket under
+`evaluation-results/`. Messages that repeatedly fail to start the state
+machine land in a 14-day dead-letter queue rather than being silently
+redelivered until retention expires.

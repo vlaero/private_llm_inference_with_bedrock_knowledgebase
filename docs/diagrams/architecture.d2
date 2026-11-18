@@ -24,11 +24,9 @@
 
 # Differences from the Mermaid version are cosmetic only: the same nodes,
 
-# the same edges, the same directions. Semantic shapes carry real meaning
+# the same edges, the same directions. Cylinders carry the store semantics,
 
-# here - cylinders for the four stores, a cloud for the IGW, a person for
-
-# the operator.
+# a cloud denotes the IGW, and the operator is a person shape.
 
 
 
@@ -108,6 +106,14 @@ docs: "S3 documents" {
 
 
 
+results: "S3 evaluation results" {
+
+  shape: cylinder
+
+}
+
+
+
 ud: "S3 userdata" {
 
   shape: cylinder
@@ -131,6 +137,24 @@ bk: "S3 state backup" {
 }
 
 
+
+pipeline: "Ingest + evaluate pipeline" {
+
+  sqs: "SQS ingestion-events queue"
+
+  dlq: "SQS dead-letter queue"
+
+  start_lambda: "start-kb-pipeline Lambda"
+
+  sfn: "Step Functions ingest-evaluate"
+
+  eval_lambda: "evaluate Lambda"
+
+}
+
+
+
+# Application tier
 
 operator -> route53: "resolve FQDN"
 
@@ -157,4 +181,24 @@ asg -> bk: "instance state"
 asg -> nat: "private egress"
 
 nat -> igw
+
+
+
+# Ingest + evaluate pipeline
+
+docs -> pipeline.sqs: "S3 event via EventBridge"
+
+pipeline.sqs -> pipeline.start_lambda: "batch"
+
+pipeline.sqs -> pipeline.dlq: "3 failed receives"
+
+pipeline.start_lambda -> pipeline.sfn: "start_execution"
+
+pipeline.sfn -> kb: "StartIngestionJob / GetIngestionJob"
+
+pipeline.sfn -> pipeline.eval_lambda: "InvokeFunction"
+
+pipeline.eval_lambda -> kb: "RetrieveAndGenerate"
+
+pipeline.eval_lambda -> results: "PutObject"
 

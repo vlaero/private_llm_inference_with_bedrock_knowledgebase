@@ -51,3 +51,36 @@ error into a confusing one.
     `route53_zone_arn` is non-null, because an IAM resource policy with a null
     `Resource` fails validation. With no private zone configured the instance
     has no permission to write a record, which is the correct behaviour.
+19. **The ASL template ends in `.tftpl`, not `.json`.** `templatefile()` does
+    not care about the extension, but JSON linters do — the `${...}`
+    interpolation sites are not valid JSON until rendered. Renaming the file
+    requires updating the `templatefile()` path in
+    `modules/rag-pipeline/main.tf`.
+20. **Both Lambdas use `python3.14`.** The runtime must be published in
+    `aws_region`; if your region lags, override `runtime = "python3.12"` on
+    both resources. The inline handler and `evaluate/handler.py` are clean on
+    either runtime.
+21. **`ingestion_prefix` defaults to empty, not `/`.** S3 object keys never
+    begin with a leading slash, so a `/` default would silence the EventBridge
+    rule entirely. Supply the prefix as a plain string (`documents/`), not
+    `/documents/`.
+22. **SQS and Step Functions have different failure semantics.** The start
+    Lambda fails as a unit on `start_execution` exceptions and SQS redelivers
+    the batch up to `maxReceiveCount = 3` before parking messages in the DLQ.
+    A malformed record inside the batch is silently skipped (not retried). A
+    failure hidden inside the state machine — StartIngestionJob,
+    `RetrieveAndGenerate`, evaluate Lambda — fails the execution, not the
+    queue; look at Step Functions, not the DLQ.
+23. **The golden dataset IAM is object-scoped.** `s3:GetObject` is granted on
+    the exact object derived from `golden_dataset_s3_uri`; changing the URI
+    changes the granted resource. A typo in the bucket part produces a plan
+    against the wrong object and an `AccessDenied` at evaluation time.
+24. **The evaluation model accepts a bare ID or an inference-profile ARN.**
+    The IAM policy covers both forms; if RetrieveAndGenerate fails with
+    `AccessDenied` and your region requires a cross-region inference profile,
+    pass `arn:aws:bedrock:<region>:<account>:inference-profile/<id>` rather
+    than `amazon.nova-lite-v1:0`.
+25. **The evaluation Lambda timeout is 900 s — the Lambda maximum.** Rough
+    budget: ~150 questions at 5 s each including cold start, or ~300 at 3 s
+    each. Growing the golden dataset past this needs a batching orchestrator,
+    not a longer timeout.

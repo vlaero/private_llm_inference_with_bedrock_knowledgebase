@@ -7,8 +7,19 @@
 | `alb_security_group_id`, `app_security_group_id`, `vpc_endpoint_security_group_id` | Security groups |
 | `rag_db_security_group_id`, `rag_cluster_endpoint`, `rag_master_secret_arn`, `rag_vector_dimension` | Aurora |
 | `knowledge_base_id`, `knowledge_base_data_source_id` | Bedrock |
+| `rag_pipeline_state_machine_arn` | Target for `aws stepfunctions start-execution` |
 | `private_zone_id`, `private_zone_name`, `llm_fqdn` | DNS; `llm_fqdn` is computed, no record is created by the module |
 | `nat_eip`, `nat_eip_allocation_id` | Declared in `eip.tf`, not `outputs.tf` |
+
+The `rag_pipeline` module also exports `evaluation_lambda_arn`,
+`evaluation_lambda_name`, `start_pipeline_lambda_name`, `sqs_queue_arn` and
+`sqs_queue_url`; only `state_machine_arn` is re-exported at the root. For the
+rest, read from state:
+
+~~~bash
+tofu state show module.rag_pipeline.aws_lambda_function.evaluate
+tofu state show module.rag_pipeline.aws_sqs_queue.ingestion_events_dlq
+~~~
 
 ## Security groups
 
@@ -17,6 +28,7 @@
                                                 |
                                                 +-> Aurora 5432 (RAG SG source rule)
                                                 +-> endpoints (endpoint SG source rule)
+                                                +-> NAT (Bedrock via bedrock-agent-runtime)
 ~~~
 
 - `sg_alb` allows `0.0.0.0/0` on `llm_port` and is attached to nothing. It
@@ -27,6 +39,12 @@
 - `sg_app` must be listed in `source_security_group_ids` on the endpoint SG. A
   new workload added without that entry has its endpoint traffic silently
   dropped.
+- The evaluation Lambda also attaches to `sg_app`. Its S3 reads and writes go
+  via the S3 gateway endpoint; its calls to
+  `bedrock-agent-runtime:RetrieveAndGenerate` egress via NAT because the
+  `bedrock-agent-runtime` interface endpoint is not yet published in
+  `ap-southeast-4`. That is why the Lambda retains `egress_rules = ["all-all"]`
+  on `sg_app`.
 - The Aurora SG is not registered on the endpoint SG; Bedrock reaches the
   cluster AWS-side via the Data API.
 - No port 22 ingress exists anywhere. Use Session Manager.

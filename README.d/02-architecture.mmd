@@ -14,9 +14,18 @@ flowchart TB
   SM["Secrets Manager - registry credentials"]
   KB["Bedrock Knowledge Base"]
   Docs["S3 documents"]
+  Results["S3 evaluation results"]
   UD["S3 userdata"]
   MC["S3 model cache"]
   BK["S3 state backup"]
+
+  subgraph Pipeline["Ingest + evaluate pipeline"]
+    SQS["SQS ingestion-events queue"]
+    DLQ["SQS dead-letter queue"]
+    StartLambda["start-kb-pipeline Lambda"]
+    SFN["Step Functions ingest-evaluate"]
+    EvalLambda["evaluate Lambda"]
+  end
 
   Op -->|"resolve FQDN"| R53
   R53 -->|"A record"| ASG
@@ -31,3 +40,12 @@ flowchart TB
   ASG -->|"instance state"| BK
   ASG -->|"private egress"| NAT
   NAT --> IGW
+
+  Docs -->|"S3 event via EventBridge"| SQS
+  SQS -->|"batch"| StartLambda
+  SQS -->|"3 failed receives"| DLQ
+  StartLambda -->|"start_execution"| SFN
+  SFN -->|"StartIngestionJob / GetIngestionJob"| KB
+  SFN -->|"InvokeFunction"| EvalLambda
+  EvalLambda -->|"RetrieveAndGenerate"| KB
+  EvalLambda -->|"PutObject"| Results
