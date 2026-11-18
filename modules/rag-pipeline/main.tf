@@ -196,9 +196,13 @@ resource "aws_lambda_function" "start_pipeline" {
   function_name = "${var.name_prefix}-start-kb-pipeline"
   role          = aws_iam_role.lambda_start.arn
   handler       = "handler.handler"
-  runtime       = "python3.12"
-  timeout       = 60
-  memory_size   = 128
+  # python3.14: the inline handler uses only boto3, os and json, none of
+  # which are affected by the 3.14 removals (typing.ByteString,
+  # pkgutil.find_loader/get_loader, argparse.FileType, the stdlib 'parser'
+  # module, and the array 'u' type). No code changes are required.
+  runtime     = "python3.14"
+  timeout     = 60
+  memory_size = 128
 
   filename         = data.archive_file.start_pipeline.output_path
   source_code_hash = data.archive_file.start_pipeline.output_base64sha256
@@ -554,7 +558,10 @@ resource "aws_lambda_function" "evaluate" {
   function_name = "${var.name_prefix}-evaluate"
   role          = aws_iam_role.evaluate.arn
   handler       = "handler.handler"
-  runtime       = "python3.12"
+  # python3.14: see evaluate/handler.py — the only 3.14-relevant change is
+  # datetime.UTC in place of datetime.timezone.utc (both available, the
+  # former is the documented idiom from 3.11 on).
+  runtime = "python3.14"
   # 900 s rather than 300 s: one RetrieveAndGenerate per golden item at 2-5 s
   # each, plus cold start and the S3 round-trip, approaches 300 s for a
   # 55-question dataset and exceeds it on any growth.

@@ -13,7 +13,7 @@ GOLDEN_DATASET_URI = os.environ.get("GOLDEN_DATASET_URI")  # can also come from 
 RESULTS_BUCKET = os.environ["RESULTS_BUCKET"]
 RESULTS_PREFIX = os.environ.get("RESULTS_PREFIX", "evaluations/")
 
-def parse_s3_uri(uri: str):
+def parse_s3_uri(uri: str) -> tuple[str, str]:
     """s3://bucket/key → (bucket, key)"""
     parsed = urlparse(uri)
     if parsed.scheme != "s3":
@@ -84,7 +84,7 @@ def simple_score(expected: str, generated: str) -> dict:
         "token_overlap": round(overlap, 4),
     }
 
-def handler(event, context):
+def handler(event: dict, context) -> dict:
     print("Event:", json.dumps(event, default=str))
 
     knowledge_base_id = event.get("knowledge_base_id") or KNOWLEDGE_BASE_ID
@@ -152,11 +152,12 @@ def handler(event, context):
     }
 
     # 4. Write results to S3
-    # datetime.timezone.utc rather than utcnow(): utcnow() is deprecated on
-    # Python 3.12+ because it produces a naive datetime whose tzinfo does not
-    # say UTC. The strftime format has no timezone component, so the rendered
-    # string is identical either way.
-    timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    #
+    # datetime.UTC (PEP 615, available from Python 3.11) is the documented
+    # idiom on 3.14; it is a plain alias for datetime.timezone.utc. The
+    # strftime format has no timezone component, so the rendered timestamp
+    # is identical to the previous datetime.timezone.utc form.
+    timestamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d-%H%M%S")
     result_key = f"{results_prefix.rstrip('/')}/{timestamp}-ingestion-{ingestion_job_id}.json"
 
     output = {
