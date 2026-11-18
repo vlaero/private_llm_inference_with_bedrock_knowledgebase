@@ -3,6 +3,31 @@
 # Get current AWS Account ID
 data "aws_caller_identity" "current" {}
 
+locals {
+  # S3 ARNs are region-less and account-less: "arn:aws:s3:::bucket-name". The
+  # bucket module returns exactly that, so trimming the prefix yields the
+  # bucket name. Split on "/" so a caller that appended an object key still
+  # resolves to the bucket name rather than "bucket/key".
+  results_bucket_name = element(split("/", trimprefix(var.results_bucket_arn, "arn:aws:s3:::")), 0)
+
+  # Derive a concrete object ARN from the s3:// URI so the IAM policy can pin
+  # to a single object rather than the whole bucket. The regex captures the
+  # bucket name up to the first "/", which is the only place an s3:// URI can
+  # legally put it.
+  golden_dataset_bucket = regex("^s3://([^/]+)/", var.golden_dataset_s3_uri)[0]
+  golden_dataset_key    = replace(var.golden_dataset_s3_uri, "s3://${local.golden_dataset_bucket}/", "")
+  golden_dataset_arn    = "arn:aws:s3:::${local.golden_dataset_bucket}/${local.golden_dataset_key}"
+
+  # Accept either a bare foundation-model ID or a full ARN (needed when the
+  # region requires a cross-region inference profile). The ARN form is passed
+  # straight through so IAM and the Lambda both pin to the same resource.
+  evaluation_model_arn = (
+    startswith(var.evaluation_model_id, "arn:")
+    ? var.evaluation_model_id
+    : "arn:aws:bedrock:${var.aws_region}::foundation-model/${var.evaluation_model_id}"
+  )
+}
+
 resource "aws_sqs_queue" "ingestion_events" {
   name                       = "${var.name_prefix}-kb-ingestion-events"
   visibility_timeout_seconds = 300          # longer than Lambda timeout
@@ -14,9 +39,14 @@ resource "aws_sqs_queue" "ingestion_events" {
   }
 }
 
-# SQS queue
-# Allow EventBridge to send messages
+# SQS queue policy.
+#
+# Counted on enable_s3_trigger because it references the EventBridge rule's
+# ARN: with the trigger disabled the rule has zero instances and the inline
+# ARN expansion would fail with "Invalid index" at plan time. When the trigger
+# is off the queue is unused and needs no sender policy.
 resource "aws_sqs_queue_policy" "allow_eventbridge" {
+  count     = var.enable_s3_trigger ? 1 : 0
   queue_url = aws_sqs_queue.ingestion_events.id
 
   policy = jsonencode({
@@ -84,33 +114,45 @@ sfn = boto3.client("stepfunctions")
 STATE_MACHINE_ARN = os.environ["STATE_MACHINE_ARN"]
 
 def handler(event, context):
-    # event["Records"] contains the batched S3 events from SQS
+    # event["Records"] contains the batched S3 events from SQS.
     print(f"Received batch of {len(event.get('Records', []))} messages")
 
-    # Optional: extract unique object keys if you want to pass them downstream
+    # Extract unique object keys for logging / future use. The state machine
+    # itself does not need them: the ASL has the knowledge base and data
+    # source IDs baked in via templatefile, and StartIngestionJob syncs the
+    # whole data source rather than a per-file subset.
     keys = []
     for record in event.get("Records", []):
-        body = json.loads(record["body"])
-        # EventBridge → SQS wraps the original event
+        # Scoped per record: one malformed message must not fail the entire
+        # batch. With ReportBatchItemFailures and no batchItemFailures in the
+        # response, SQS treats the whole batch as successful, so swallowing a
+        # single bad body here is the intended behaviour.
+        try:
+            body = json.loads(record["body"])
+        except Exception as e:
+            print(f"Skipping malformed record: {e}")
+            continue
+
         detail = body.get("detail", {})
         obj = detail.get("object", {})
         if "key" in obj:
             keys.append(obj["key"])
 
+    unique_keys = sorted(set(keys))
     input_payload = {
         "trigger": "s3-batch",
-        "object_keys": list(set(keys)),
-        "count": len(set(keys))
+        "object_keys": unique_keys,
+        "count": len(unique_keys),
     }
 
     response = sfn.start_execution(
         stateMachineArn=STATE_MACHINE_ARN,
-        input=json.dumps(input_payload)
+        input=json.dumps(input_payload),
     )
 
     return {
         "statusCode": 200,
-        "executionArn": response["executionArn"]
+        "executionArn": response["executionArn"],
     }
 EOF
     filename = "handler.py"
@@ -130,9 +172,14 @@ resource "aws_lambda_function" "start_pipeline" {
 
   environment {
     variables = {
-      STATE_MACHINE_ARN = var.state_machine_arn
+      # The state machine is created below in this same module. There is no
+      # state_machine_arn input: passing the ARN in from outside would be
+      # circular, and the caller does not know it before this module runs.
+      STATE_MACHINE_ARN = aws_sfn_state_machine.ingest_evaluate.arn
     }
   }
+
+  depends_on = [aws_iam_role_policy.lambda_start]
 }
 
 # Event source mapping
@@ -145,6 +192,13 @@ resource "aws_lambda_event_source_mapping" "sqs_to_lambda" {
 
   # Optional but useful
   function_response_types = ["ReportBatchItemFailures"]
+
+  # The polling role must be able to read the queue before the mapping is
+  # created, otherwise the first apply can fail with an authorisation error.
+  depends_on = [
+    aws_sqs_queue.ingestion_events,
+    aws_iam_role_policy.lambda_start,
+  ]
 }
 
 # IAM role and policy
@@ -169,8 +223,8 @@ resource "aws_iam_role_policy" "lambda_start" {
     Version = "2012-10-17"
     Statement = [
       {
-        Effect   = "Allow"
-        Action   = [
+        Effect = "Allow"
+        Action = [
           "sqs:ReceiveMessage",
           "sqs:DeleteMessage",
           "sqs:GetQueueAttributes"
@@ -178,18 +232,22 @@ resource "aws_iam_role_policy" "lambda_start" {
         Resource = aws_sqs_queue.ingestion_events.arn
       },
       {
-        Effect   = "Allow"
-        Action   = ["states:StartExecution"]
-        Resource = var.state_machine_arn
+        Effect = "Allow"
+        Action = ["states:StartExecution"]
+        # Scoped to the state machine this module creates. There is no
+        # var.state_machine_arn to reference.
+        Resource = aws_sfn_state_machine.ingest_evaluate.arn
       },
       {
-        Effect   = "Allow"
-        Action   = [
+        Effect = "Allow"
+        Action = [
           "logs:CreateLogGroup",
           "logs:CreateLogStream",
           "logs:PutLogEvents"
         ]
-        Resource = "*"
+        # Scoped to this Lambda's log group. The wildcard covers the
+        # "/aws/lambda/<name>" group and its streams.
+        Resource = "arn:aws:logs:${var.aws_region}:${data.aws_caller_identity.current.account_id}:log-group:/aws/lambda/${var.name_prefix}-start-kb-pipeline*"
       }
     ]
   })
@@ -273,13 +331,23 @@ resource "aws_iam_role_policy" "sfn" {
 # -------------------------------------------------
 # State machine
 # -------------------------------------------------
+# The ASL is a template: knowledge base / data source IDs, the evaluation
+# Lambda ARN and the golden dataset URI are injected at plan time rather than
+# expected in the execution input. Without this, every execution started from
+# SQS would arrive with only { trigger, object_keys, count } and the first
+# state would fail on a missing $.knowledge_base_id.
 resource "aws_sfn_state_machine" "ingest_evaluate" {
   name     = "${var.name_prefix}-ingest-evaluate"
   role_arn = aws_iam_role.sfn.arn
 
   definition = templatefile("${path.module}/templates/ingest_evaluate.asl.json", {
-    # You can also inject values here if you prefer,
-    # but the current ASL expects them in the execution input.
+    # jsonencode emits a valid JSON string literal (quoted and escaped), so a
+    # value containing a quote or backslash cannot break the definition.
+    knowledge_base_id     = jsonencode(var.knowledge_base_id)
+    data_source_id        = jsonencode(var.data_source_id)
+    evaluation_lambda_arn = jsonencode(aws_lambda_function.evaluate.arn)
+    golden_dataset_uri    = jsonencode(var.golden_dataset_s3_uri)
+    results_prefix        = jsonencode(var.results_prefix)
   })
 
   logging_configuration {
@@ -291,6 +359,11 @@ resource "aws_sfn_state_machine" "ingest_evaluate" {
   tags = merge(var.tags, {
     Purpose = "Bedrock KB ingest + evaluation"
   })
+
+  depends_on = [
+    aws_iam_role_policy.sfn,
+    aws_cloudwatch_log_group.sfn,
+  ]
 }
 
 resource "aws_cloudwatch_log_group" "sfn" {
@@ -336,30 +409,26 @@ resource "aws_iam_role_policy" "evaluate" {
       },
 
       # -------------------------------------------------
-      # Read the golden dataset
+      # Read the golden dataset. Pinned to the exact object derived from
+      # var.golden_dataset_s3_uri — see local.golden_dataset_arn.
       # -------------------------------------------------
       {
-        Sid      = "ReadGoldenDataset"
-        Effect   = "Allow"
-        Action   = [
+        Sid    = "ReadGoldenDataset"
+        Effect = "Allow"
+        Action = [
           "s3:GetObject",
           "s3:GetObjectVersion"
         ]
-        Resource = [
-          # Adjust to your exact golden dataset object ARN
-          "${var.golden_dataset_arn}"
-          # or if you prefer bucket + prefix style:
-          # "${var.golden_dataset_bucket_arn}/${var.golden_dataset_key}"
-        ]
+        Resource = [local.golden_dataset_arn]
       },
 
       # -------------------------------------------------
       # Write evaluation results
       # -------------------------------------------------
       {
-        Sid      = "WriteEvaluationResults"
-        Effect   = "Allow"
-        Action   = [
+        Sid    = "WriteEvaluationResults"
+        Effect = "Allow"
+        Action = [
           "s3:PutObject",
           "s3:AbortMultipartUpload"
         ]
@@ -396,7 +465,16 @@ resource "aws_iam_role_policy" "evaluate" {
         ]
       },
 
-      # Required when RetrieveAndGenerate uses a foundation model
+      # -------------------------------------------------
+      # Invoke the model used by RetrieveAndGenerate.
+      #
+      # local.evaluation_model_arn is either the foundation-model ARN expanded
+      # from a bare model ID, or a cross-region inference-profile ARN supplied
+      # by the caller. An inference profile routes to the underlying
+      # foundation model in a peer region, whose ARN is region-scoped
+      # differently from the caller's region, so the second entry wildcards
+      # the region rather than the resource type.
+      # -------------------------------------------------
       {
         Sid    = "BedrockInvokeModel"
         Effect = "Allow"
@@ -405,9 +483,20 @@ resource "aws_iam_role_policy" "evaluate" {
           "bedrock:InvokeModelWithResponseStream"
         ]
         Resource = [
-          # Tighten to the specific model(s) you actually use
-          "arn:aws:bedrock:${var.aws_region}::foundation-model/${var.evaluation_model_id}",
-          # If you also use inference profiles later, add them here
+          local.evaluation_model_arn,
+          "arn:aws:bedrock:*::foundation-model/*",
+        ]
+      },
+
+      # Reading an inference profile is authorised against the profile
+      # resource, not the model resource, so it cannot share the statement
+      # above.
+      {
+        Sid      = "BedrockInferenceProfile"
+        Effect   = "Allow"
+        Action   = ["bedrock:GetInferenceProfile"]
+        Resource = [
+          "arn:aws:bedrock:*:${data.aws_caller_identity.current.account_id}:inference-profile/*"
         ]
       }
     ]
@@ -429,19 +518,22 @@ resource "aws_lambda_function" "evaluate" {
   role          = aws_iam_role.evaluate.arn
   handler       = "handler.handler"
   runtime       = "python3.12"
-  timeout       = 300          # 5 minutes – adjust based on 55 questions
-  memory_size   = 512
+  # 900 s rather than 300 s: one RetrieveAndGenerate per golden item at 2-5 s
+  # each, plus cold start and the S3 round-trip, approaches 300 s for a
+  # 55-question dataset and exceeds it on any growth.
+  timeout     = 900
+  memory_size = 512
 
   filename         = data.archive_file.evaluate.output_path
   source_code_hash = data.archive_file.evaluate.output_base64sha256
 
   environment {
     variables = {
-      KNOWLEDGE_BASE_ID      = var.knowledge_base_id
-      EVALUATION_MODEL_ARN   = var.evaluation_model_arn
-      GOLDEN_DATASET_URI     = var.golden_dataset_uri
-      RESULTS_BUCKET         = var.results_bucket_name
-      RESULTS_PREFIX         = var.results_prefix
+      KNOWLEDGE_BASE_ID    = var.knowledge_base_id
+      EVALUATION_MODEL_ARN = local.evaluation_model_arn
+      GOLDEN_DATASET_URI   = var.golden_dataset_s3_uri
+      RESULTS_BUCKET       = local.results_bucket_name
+      RESULTS_PREFIX       = var.results_prefix
     }
   }
 
@@ -450,8 +542,13 @@ resource "aws_lambda_function" "evaluate" {
     security_group_ids = var.vpc_security_group_ids
   }
 
-  # When a Lambda is in a VPC it needs this managed policy
-  # (or equivalent permissions on the role)
+  # IAM must be in place before the Lambda is created — otherwise the first
+  # apply can succeed for the function and only fail later, at invocation,
+  # with an AccessDenied that the plan does not surface.
+  depends_on = [
+    aws_iam_role_policy.evaluate,
+    aws_iam_role_policy_attachment.evaluate_vpc_access,
+  ]
 }
 
 # Attach the AWS managed policy that lets Lambda create ENIs
@@ -459,4 +556,3 @@ resource "aws_iam_role_policy_attachment" "evaluate_vpc_access" {
   role       = aws_iam_role.evaluate.name
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
 }
-

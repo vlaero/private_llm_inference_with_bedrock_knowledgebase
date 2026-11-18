@@ -10,13 +10,8 @@ variable "ingestion_bucket_name" {
 
 variable "ingestion_prefix" {
   type        = string
-  default     = "/"
-  description = "Prefix that contains the PDFs"
-}
-
-variable "state_machine_arn" {
-  type        = string
-  description = "ARN of the Step Functions state machine that runs ingest + evaluate"
+  default     = ""
+  description = "Prefix that contains the PDFs. The empty string matches every key at the bucket root: S3 object keys never begin with a leading slash, so a default of \"/\" would match nothing and the EventBridge rule would never fire."
 }
 
 variable "enable_s3_trigger" {
@@ -41,6 +36,7 @@ variable "name_prefix" {
 
 variable "golden_dataset_s3_uri" {
   type        = string
+  description = "S3 URI of the JSONL golden dataset (e.g. s3://bucket/key.jsonl). The evaluation Lambda reads it via s3:GetObject; the IAM policy is scoped to this exact object, so changing the URI changes the granted permissions."
 }
 
 variable "knowledge_base_id" {
@@ -59,13 +55,18 @@ variable "results_bucket_arn" {
 
 variable "results_prefix" {
   type        = string
-  description = "Key prefix for evaluation results (e.g. evaluations/)"
-  default     = "evaluations/"
+  description = "Key prefix for evaluation results. Should match the folder object created in the results bucket (e.g. evaluation-results/)."
+  default     = "evaluation-results/"
 }
 
 variable "evaluation_model_id" {
   type        = string
-  description = "Foundation model ID used by RetrieveAndGenerate (e.g. amazon.nova-lite-v1:0 or anthropic.claude-...)"
+  description = "Foundation model used by RetrieveAndGenerate. Either a bare model ID (e.g. amazon.nova-lite-v1:0) or a full ARN, including cross-region inference-profile ARNs (arn:aws:bedrock:<region>:<account>:inference-profile/<id>). A bare ID is expanded to arn:aws:bedrock:<region>::foundation-model/<id>; a value starting with arn: is used as-is."
+
+  validation {
+    condition     = length(trimspace(var.evaluation_model_id)) > 0
+    error_message = "evaluation_model_id must not be empty."
+  }
 }
 
 variable "vpc_subnet_ids" {
@@ -88,4 +89,3 @@ variable "tags" {
   type        = map(string)
   default     = {}
 }
-
