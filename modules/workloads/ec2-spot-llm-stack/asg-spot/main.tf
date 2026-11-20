@@ -50,6 +50,17 @@ locals {
     fqdn                  = var.fqdn
     route53_zone_id       = var.route53_zone_id
   }
+
+  # Render each userdata script once, here rather than in the aws_s3_object
+  # resources, so the etag below can hash the SAME string that is uploaded.
+  # The previous etag hashed only userdata_vars, which meant editing a script
+  # produced no diff on aws_s3_object and the new script never reached S3 —
+  # instances then bootstrapped from the stale object.
+  userdata_rendered = {
+    sh          = templatefile("${path.module}/userdata.sh", local.userdata_vars)
+    vllm        = templatefile("${path.module}/userdata-vllm.sh", local.userdata_vars)
+    vllm_neuron = templatefile("${path.module}/userdata-vllm-neuron.sh", local.userdata_vars)
+  }
 }
 
 # =============================================
@@ -130,25 +141,27 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "model_cache" {
 # =============================================
 # Upload Templated UserData Scripts to S3
 # =============================================
+# etag is the MD5 of the uploaded body (single-part upload), so hashing the
+# rendered string makes an edit to any script produce an in-place update.
 resource "aws_s3_object" "userdata_sh" {
   bucket  = aws_s3_bucket.userdata.id
   key     = "userdata.sh"
-  content = templatefile("${path.module}/userdata.sh", local.userdata_vars)
-  etag    = sha1(jsonencode(local.userdata_vars))
+  content = local.userdata_rendered.sh
+  etag    = md5(local.userdata_rendered.sh)
 }
 
 resource "aws_s3_object" "userdata_vllm" {
   bucket  = aws_s3_bucket.userdata.id
   key     = "userdata-vllm.sh"
-  content = templatefile("${path.module}/userdata-vllm.sh", local.userdata_vars)
-  etag    = sha1(jsonencode(local.userdata_vars))
+  content = local.userdata_rendered.vllm
+  etag    = md5(local.userdata_rendered.vllm)
 }
 
 resource "aws_s3_object" "userdata_vllm_neuron" {
   bucket  = aws_s3_bucket.userdata.id
   key     = "userdata-vllm-neuron.sh"
-  content = templatefile("${path.module}/userdata-vllm-neuron.sh", local.userdata_vars)
-  etag    = sha1(jsonencode(local.userdata_vars))
+  content = local.userdata_rendered.vllm_neuron
+  etag    = md5(local.userdata_rendered.vllm_neuron)
 }
 
 # =============================================

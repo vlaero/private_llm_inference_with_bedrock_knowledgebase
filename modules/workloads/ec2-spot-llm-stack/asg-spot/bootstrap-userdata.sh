@@ -1,7 +1,16 @@
 #!/bin/bash
 set -euo pipefail
 
-# Configuration
+# Rendered by templatefile() from aws_launch_template.spot in main.tf, so
+# Terraform interpolates EVERY ${...} it finds in this file. Only the three
+# assignments below are Terraform variables.
+#
+# Everything after them is plain bash and must not use ${NAME} syntax: write
+# $NAME instead. ${USERDATA_BUCKET} would be read as a Terraform variable and
+# fail with "vars map does not contain key". If a braced form is genuinely
+# needed, escape it as $${NAME} so Terraform emits a literal ${NAME}.
+
+# Configuration (Terraform variables)
 USERDATA_BUCKET="${userdata_bucket}"
 SCRIPT_KEY="${userdata_script_key}"
 REGION="${region}"
@@ -20,9 +29,9 @@ LOCAL_SCRIPT="/tmp/full-userdata.sh"
 # the loop work.
 attempt=1
 max_attempts=10
-until aws s3 cp "s3://$${USERDATA_BUCKET}/$${SCRIPT_KEY}" "$LOCAL_SCRIPT" --region "$REGION"; do
+until aws s3 cp "s3://$USERDATA_BUCKET/$SCRIPT_KEY" "$LOCAL_SCRIPT" --region "$REGION"; do
   if [ "$attempt" -ge "$max_attempts" ]; then
-    echo "Failed to download s3://$${USERDATA_BUCKET}/$${SCRIPT_KEY} after $${attempt} attempts" >&2
+    echo "Failed to download s3://$USERDATA_BUCKET/$SCRIPT_KEY after $attempt attempts" >&2
     exit 1
   fi
   sleep $(( attempt * 5 ))
