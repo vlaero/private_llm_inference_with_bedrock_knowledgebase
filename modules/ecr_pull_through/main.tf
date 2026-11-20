@@ -93,9 +93,13 @@ resource "aws_ecr_repository_creation_template" "pull_through" {
     encryption_type = "AES256"
   }
 
-  lifecycle_policy {
-    rules = local.cache_lifecycle_policy
-  }
+  # An argument, not a nested block: the provider schema declares this as a
+  # JSON string. It was written as a block in the previous revision and
+  # rejected with "Blocks of type lifecycle_policy are not expected here".
+  # local.cache_lifecycle_policy holds the finished document, so this is a
+  # straight assignment. repository_policy is a string argument too, if one is
+  # ever needed here.
+  lifecycle_policy = local.cache_lifecycle_policy
 
   # Tagging through the template is the only way the cached repositories get
   # tags, since nothing in this module creates them. Without it there is no
