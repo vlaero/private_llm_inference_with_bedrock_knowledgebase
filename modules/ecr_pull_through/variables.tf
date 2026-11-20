@@ -56,6 +56,35 @@ variable "github_password" {
   sensitive   = true
 }
 
+variable "secret_recovery_window_in_days" {
+  description = <<-EOT
+    Recovery window applied to the two pull-through cache secrets.
+
+    0 disables the window: `tofu destroy` force-deletes the secret and the
+    name is immediately reusable. Any non-zero value is a deletion safety
+    net, but it also reserves the name for that many days after destroy, so
+    a rebuild in the same account and region fails with "a secret with this
+    name is already scheduled for deletion" until you run
+    `restore-secret` followed by `delete-secret --force-delete-without-recovery`.
+
+    Set 7-30 for an environment where losing the credential would be
+    expensive to recover; leave at 0 where the secrets are regenerated from
+    variables on every apply.
+
+    AWS accepts exactly 0, or 7 through 30 inclusive.
+  EOT
+  type        = number
+  default     = 0
+
+  validation {
+    condition = (
+      var.secret_recovery_window_in_days == 0 ||
+      (var.secret_recovery_window_in_days >= 7 && var.secret_recovery_window_in_days <= 30)
+    )
+    error_message = "secret_recovery_window_in_days must be 0, or between 7 and 30 inclusive. AWS rejects values of 1-6."
+  }
+}
+
 variable "tags" {
   description = "Common tags"
   type        = map(string)

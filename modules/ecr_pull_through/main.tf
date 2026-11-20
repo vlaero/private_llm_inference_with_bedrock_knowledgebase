@@ -5,15 +5,26 @@ data "aws_caller_identity" "current" {}
 data "aws_region" "current" {}
 
 # Create the dockerhub Secret container
+#
+# recovery_window_in_days is explicit here: the default 30-day window reserves
+# the secret name for a month after `tofu destroy`, so the next apply in the
+# same account + region fails with "a secret with this name is already
+# scheduled for deletion". The name cannot be namespaced to avoid the clash —
+# ECR requires pull-through cache credentials to live at
+# ecr-pullthroughcache/<prefix>. See var.secret_recovery_window_in_days.
 resource "aws_secretsmanager_secret" "docker_hub" {
-  name        = "ecr-pullthroughcache/${var.dockerhub_ecr_repository_prefix}"
-  description = "Docker Hub credentials for ECR Pull Through Cache"
+  name                    = "ecr-pullthroughcache/${var.dockerhub_ecr_repository_prefix}"
+  description             = "Docker Hub credentials for ECR Pull Through Cache"
+  recovery_window_in_days = var.secret_recovery_window_in_days
+  tags                    = var.tags
 }
 
 # Create the GHCR Secret Container
 resource "aws_secretsmanager_secret" "ghcr" {
-  name        = "ecr-pullthroughcache/${var.github_ecr_repository_prefix}"
-  description = "GitHub Container Registry credentials for ECR"
+  name                    = "ecr-pullthroughcache/${var.github_ecr_repository_prefix}"
+  description             = "GitHub Container Registry credentials for ECR"
+  recovery_window_in_days = var.secret_recovery_window_in_days
+  tags                    = var.tags
 }
 
 # Populate the dockerhub Secret with the variables
@@ -122,4 +133,3 @@ output "ecr_public_repository_url" {
   value       = "${data.aws_caller_identity.current.account_id}.dkr.ecr.${data.aws_region.current.id}.amazonaws.com/${var.ecr_public_ecr_repository_prefix}"
   description = "The base ECR URL for pulling cached images"
 }
-
