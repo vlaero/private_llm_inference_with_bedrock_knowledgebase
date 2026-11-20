@@ -20,9 +20,9 @@ LOCAL_SCRIPT="/tmp/full-userdata.sh"
 # the loop work.
 attempt=1
 max_attempts=10
-until aws s3 cp "s3://${USERDATA_BUCKET}/${SCRIPT_KEY}" "$LOCAL_SCRIPT" --region "$REGION"; do
+until aws s3 cp "s3://$${USERDATA_BUCKET}/$${SCRIPT_KEY}" "$LOCAL_SCRIPT" --region "$REGION"; do
   if [ "$attempt" -ge "$max_attempts" ]; then
-    echo "Failed to download s3://${USERDATA_BUCKET}/${SCRIPT_KEY} after ${attempt} attempts" >&2
+    echo "Failed to download s3://$${USERDATA_BUCKET}/$${SCRIPT_KEY} after $${attempt} attempts" >&2
     exit 1
   fi
   sleep $(( attempt * 5 ))
