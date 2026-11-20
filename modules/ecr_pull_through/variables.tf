@@ -85,6 +85,25 @@ variable "secret_recovery_window_in_days" {
   }
 }
 
+variable "cache_image_retention_days" {
+  description = <<-EOT
+    Days before the lifecycle policy expires an image cached by the
+    pull-through cache rules.
+
+    Expiry is not free: the next pull of an expired image re-fetches it from
+    the upstream registry, so a window shorter than the image rebuild cadence
+    trades storage cost for egress and instance boot latency. Keep this above
+    the interval at which the images you deploy are republished upstream.
+  EOT
+  type        = number
+  default     = 30
+
+  validation {
+    condition     = var.cache_image_retention_days >= 7
+    error_message = "cache_image_retention_days below 7 will thrash the cache: expired images are re-pulled on next use, so the storage saving is paid back as egress and cold-start latency."
+  }
+}
+
 variable "tags" {
   description = "Common tags"
   type        = map(string)
