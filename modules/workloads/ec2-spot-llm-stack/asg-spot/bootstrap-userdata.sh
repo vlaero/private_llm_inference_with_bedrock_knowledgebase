@@ -2,13 +2,16 @@
 set -euo pipefail
 
 # Rendered by templatefile() from aws_launch_template.spot in main.tf, so
-# Terraform interpolates EVERY ${...} it finds in this file. Only the three
-# assignments below are Terraform variables.
+# Terraform interpolates every dollar-brace sequence in this file -- including
+# the ones in these comments. Only the three assignments below are Terraform
+# variables.
 #
-# Everything after them is plain bash and must not use ${NAME} syntax: write
-# $NAME instead. ${USERDATA_BUCKET} would be read as a Terraform variable and
-# fail with "vars map does not contain key". If a braced form is genuinely
-# needed, escape it as $${NAME} so Terraform emits a literal ${NAME}.
+# Everything after them is plain bash and must not use the braced form of a
+# variable reference: write $NAME instead of the dollar-brace form. A braced
+# reference to USERDATA_BUCKET would be read as a Terraform variable and fail
+# with "vars map does not contain key". If a braced form is genuinely needed,
+# escape it by doubling the opening dollar sign so Terraform emits a single
+# literal reference.
 
 # Configuration (Terraform variables)
 USERDATA_BUCKET="${userdata_bucket}"
