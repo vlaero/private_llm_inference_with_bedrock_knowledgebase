@@ -107,6 +107,11 @@ module "asg_spot" {
   fqdn                    = module.dns.fqdn
   route53_zone_arn        = module.dns.zone_arn
   route53_zone_id         = module.dns.zone_id
+  # Gate the Route53 update policy on a plan-time-known input. Deriving it
+  # inside the module from aws_route53_zone attributes would make `count`
+  # unknown whenever the zone is created or replaced, which OpenTofu rejects
+  # with "Invalid count argument".
+  enable_route53_update_policy = var.zone_name != null
   llm_framework           = var.llm_framework
   llm_model               = var.llm_model
   os_volume_size          = var.os_volume_size

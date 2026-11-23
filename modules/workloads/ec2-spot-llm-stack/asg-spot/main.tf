@@ -289,18 +289,21 @@ resource "aws_iam_role_policy" "asg_ecr_pull_through" {
 
 # Route53 A-record update policy.
 #
-# Gated on route53_zone_arn being non-null: when root has no private DNS
-# zone configured, module.dns returns null for zone_arn, and a policy with
-# Resource = null fails IAM validation at apply time. Not creating the
-# policy in that configuration is the right behaviour — there is no zone to
-# update.
+# Gated on enable_route53_update_policy, which the caller must derive from a
+# plan-time-known input (root passes `var.zone_name != null`). It deliberately
+# does NOT test route53_zone_arn: that value comes from aws_route53_zone, so
+# while the zone is being created or replaced it is "(known after apply)" and
+# OpenTofu rejects the resource with "Invalid count argument".
+#
+# Not creating the policy when no zone is configured is the right behaviour —
+# there is no zone to update.
 #
 # ChangeResourceRecordSets and GetHostedZone are scoped to the zone ARN.
 # GetChange is granted on * because change IDs (/change/C...) are not
 # hosted-zone ARNs; it's needed for any script that waits for INSYNC after
 # writing a record.
 resource "aws_iam_role_policy" "route53_update" {
-  count = var.route53_zone_arn == null ? 0 : 1
+  count = var.enable_route53_update_policy ? 1 : 0
 
   name = "${var.project}-${var.environment}-route53-update"
   role = aws_iam_role.spot.id

@@ -70,6 +70,11 @@ variable "route53_zone_id" {
   default     = null
 }
 
+variable "enable_route53_update_policy" {
+  description = "Whether to create the Route53 record-update IAM policy. Must be a plan-time-known value; the root module passes `var.zone_name != null`. Do NOT derive this from aws_route53_zone attributes (e.g. zone_arn != null): while the zone is being created or replaced that value is unknown at plan time, and OpenTofu rejects an unknown count with \"Invalid count argument\"."
+  type        = bool
+}
+
 variable "key_name" {
   description = "SSH key pair name (optional)"
   type        = string
