@@ -31,12 +31,32 @@
           "Next": "IngestionFailed"
         }
       ],
+      "Next": "InitPollCount"
+    },
+
+    "InitPollCount": {
+      "Type": "Pass",
+      "Comment": "Seeds the polling budget used by CheckIngestionStatus. Without a counter the polling loop had no exit: an ingestion job that never reached COMPLETE/FAILED/STOPPED (for example one stuck in STARTING) left the execution RUNNING until Step Functions' one-year limit, with no failure to alarm on. The budget is checked in CheckIngestionStatus and must be kept in step with the literal there.",
+      "Result": {
+        "count": 0
+      },
+      "ResultPath": "$.poll",
       "Next": "WaitForIngestion"
     },
 
     "WaitForIngestion": {
       "Type": "Wait",
       "Seconds": 30,
+      "Next": "IncrementPollCount"
+    },
+
+    "IncrementPollCount": {
+      "Type": "Pass",
+      "Comment": "States.MathAdd rather than a hard-coded pass: the count has to grow across loop iterations, and a Pass state's Result is static. ResultPath writes only $.poll, so $.ingestion and $.ingestion_status survive the loop.",
+      "Parameters": {
+        "count.$": "States.MathAdd($.poll.count, 1)"
+      },
+      "ResultPath": "$.poll",
       "Next": "GetIngestionJob"
     },
 
@@ -74,6 +94,11 @@
       "Type": "Choice",
       "Choices": [
         {
+          "Variable": "$.poll.count",
+          "NumericGreaterThanEquals": 240,
+          "Next": "IngestionTimedOut"
+        },
+        {
           "Variable": "$.ingestion_status.ingestionJob.status",
           "StringEquals": "COMPLETE",
           "Next": "RunEvaluation"
@@ -81,12 +106,12 @@
         {
           "Variable": "$.ingestion_status.ingestionJob.status",
           "StringEquals": "FAILED",
-          "Next": "IngestionFailed"
+          "Next": "IngestionJobUnsuccessful"
         },
         {
           "Variable": "$.ingestion_status.ingestionJob.status",
           "StringEquals": "STOPPED",
-          "Next": "IngestionFailed"
+          "Next": "IngestionJobUnsuccessful"
         }
       ],
       "Default": "WaitForIngestion"
@@ -136,14 +161,28 @@
 
     "IngestionFailed": {
       "Type": "Fail",
+      "ErrorPath": "$.error.Error",
+      "CausePath": "States.JsonToString($.error)",
+      "Comment": "Reached only from a Catch, so $.error is always present and both paths resolve. ErrorPath keeps the underlying error name (BedrockAgent.ConflictException, States.TaskFailed, ...) instead of collapsing it to a fixed string, and CausePath carries the full error object. States.JsonToString($.error) rather than $.error.Cause because Cause is optional: States.Timeout and Lambda.Unknown arrive without one, and an unresolvable reference path inside a Fail state produces a second-order States.Runtime error that hides the real failure."
+    },
+
+    "IngestionJobUnsuccessful": {
+      "Type": "Fail",
       "Error": "IngestionFailed",
-      "Cause": "Bedrock Knowledge Base ingestion job failed or was stopped"
+      "CausePath": "States.Format('Ingestion job {} ended with status {}. Job record: {}', $.ingestion.ingestionJob.ingestionJobId, $.ingestion_status.ingestionJob.status, States.JsonToString($.ingestion_status.ingestionJob))",
+      "Comment": "Reached from CheckIngestionStatus on FAILED or STOPPED, where no Catch has run and $.error does not exist — hence a static Error and a CausePath built from the GetIngestionJob output. The job record is folded into the cause because failureReasons is where Bedrock puts the actual database or parser error (SQLState 42703, dimension mismatches, unparseable PDFs); without it the diagnosis needed a manual get-ingestion-job against the job ID. Error is kept as IngestionFailed so existing monitoring keyed on that name still matches. Every path referenced here is guaranteed present: ingestionJobId and status always accompany a non-terminal-or-failed job."
+    },
+
+    "IngestionTimedOut": {
+      "Type": "Fail",
+      "Error": "IngestionTimedOut",
+      "Cause": "Ingestion job did not reach a terminal status within the polling budget (240 polls at 30 s, roughly two hours). The job is NOT cancelled by this pipeline and may still be running in Bedrock: check list-ingestion-jobs before retrying, because startIngestionJob rejects a second concurrent job with ConflictException. To widen the budget, raise the NumericGreaterThanEquals value in CheckIngestionStatus; to poll less often, raise Seconds in WaitForIngestion. Cost is not the constraint (state transitions are billed per 1000), the budget exists only to guarantee the execution terminates."
     },
 
     "EvaluationFailed": {
       "Type": "Fail",
-      "Error": "EvaluationFailed",
-      "Cause": "Evaluation Lambda failed"
+      "ErrorPath": "$.error.Error",
+      "CausePath": "States.JsonToString($.error)"
     }
   }
 }
