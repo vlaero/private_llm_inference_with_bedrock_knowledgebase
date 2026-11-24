@@ -112,17 +112,36 @@ sql() {
 }
 
 echo "== 1. Ingestion job =="
+# No --sort-by / --sort-order here on purpose.
+#
+# ListIngestionJobs exposes sortBy (sole value STARTED_AT) and nothing else --
+# there is no sortOrder parameter on this subcommand, unlike some other AWS
+# list APIs. Passing --sort-order exits with:
+#
+#   Unknown options: --sort-order, DESCENDING
+#
+# (the CLI comma-joins the tokens it could not parse, which is why the flag
+# and its value appear as one message.) The ordering is therefore done
+# client-side over a small page, which also pins the meaning of [0] to
+# "newest" regardless of what the service's default order is.
+#
+# to_string() around startedAt keeps sort_by() from erroring if a summary
+# arrives without a startedAt -- sort_by requires the expression to yield a
+# comparable value for every element, not just most of them.
 JOBS_ARGS=(
   --region "$REGION"
   --knowledge-base-id "$KB_ID"
   --data-source-id "$DS_ID"
-  --max-results 1
-  --sort-by STARTED_AT
-  --sort-order DESCENDING
-  --query 'ingestionJobSummaries[0].{status:status,indexed:statistics.numberOfNewDocumentsIndexed,failed:statistics.numberOfDocumentsFailed,skipped:statistics.numberOfDocumentsSkipped,modified:statistics.numberOfModifiedDocumentsIndexed,started:startedAt,updated:updatedAt}'
+  --max-results 10
+  --query 'reverse(sort_by(ingestionJobSummaries, &to_string(startedAt)))[0].{status:status,description:description,indexed:statistics.numberOfNewDocumentsIndexed,failed:statistics.numberOfDocumentsFailed,skipped:statistics.numberOfDocumentsSkipped,modified:statistics.numberOfModifiedDocumentsIndexed,scanned:statistics.numberOfDocumentsScanned,started:startedAt,updated:updatedAt}'
   --output json
 )
-aws bedrock-agent list-ingestion-jobs "${JOBS_ARGS[@]}"
+LATEST_JOB=$(aws bedrock-agent list-ingestion-jobs "${JOBS_ARGS[@]}")
+if [[ -z "$LATEST_JOB" || "$LATEST_JOB" == "null" ]]; then
+  echo "No ingestion jobs found for data source $DS_ID in $REGION."
+else
+  printf '%s\n' "$LATEST_JOB"
+fi
 echo
 
 echo "== 2. Row shape =="
