@@ -85,6 +85,30 @@ variable "secret_recovery_window_in_days" {
   }
 }
 
+variable "enable_cache_lifecycle_policy" {
+  description = <<-EOT
+    Whether the repository creation templates carry a lifecycle policy.
+
+    Default true. Set false to omit lifecycle_policy entirely, which is the
+    documented no-policy case for this resource and is always accepted.
+
+    This exists because CreateRepositoryCreationTemplate has repeatedly
+    rejected policies with "instance failed to match exactly one schema
+    (matched 0 out of 4)" — most recently for a document identical to the
+    untagged example in the AWS lifecycle policy documentation apart from a
+    countUnit key, which is the field that has now been removed. Keeping a
+    switch means a fourth rejection cannot block an apply: turn it off, get
+    the templates created (they are still useful for resource_tags), and
+    re-enable once the probe described on cache_lifecycle_policy_json has
+    identified the accepted shape.
+
+    Cached repositories created while this is false carry no expiry policy
+    and are never cleaned up automatically.
+  EOT
+  type        = bool
+  default     = true
+}
+
 variable "cache_image_retention_days" {
   description = <<-EOT
     Days before the lifecycle policy expires an image cached by the
@@ -167,8 +191,10 @@ variable "cache_lifecycle_policy_json" {
 
       aws ecr delete-repository-creation-template --prefix probe
 
-    Add fields one at a time (description, tagPatternList, sinceImagePushed) to
-    find which one this endpoint rejects.
+    Add fields one at a time (description, tagPatternList, countUnit) to find
+    which one this endpoint rejects.
+
+    Ignored when enable_cache_lifecycle_policy is false.
   EOT
   type        = string
   default     = null
