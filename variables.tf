@@ -445,7 +445,34 @@ variable "evaluation_results_bucket_folder" {
 
 variable "knowledge_base_evaluation_model_id" {
   type        = string
-  description = "Foundation model used by RetrieveAndGenerate. Either a bare model ID (e.g. amazon.nova-lite-v1:0) or, when the region requires it, a full cross-region inference-profile ARN (arn:aws:bedrock:<region>:<account>:inference-profile/<id>). The rag-pipeline module builds a foundation-model ARN when given a bare ID, and the IAM policy handles both forms."
+  description = <<-EOT
+    Model used by RetrieveAndGenerate.
+
+    Three accepted forms, all resolved by the rag-pipeline module's
+    local.evaluation_model_arn:
+
+      1. A bare foundation-model ID, e.g. "amazon.titan-text-express-v1".
+         Expanded to arn:aws:bedrock:<region>::foundation-model/<id>.
+
+      2. A cross-region inference-profile ID, prefixed us./eu./apac./us-gov.,
+         e.g. "apac.amazon.nova-lite-v1:0". Expanded to
+         arn:aws:bedrock:<region>:<account>:inference-profile/<id>.
+
+      3. A full ARN, passed through unchanged. Use this for an application
+         inference profile, whose ID does not carry the geographic prefix.
+
+    Form 2 is required whenever the model cannot be invoked on demand with
+    on-demand throughput. Nova models in ap-northeast-2 are an example: form 1
+    produces
+
+      ValidationException: Invocation of model ID amazon.nova-lite-v1:0 with
+      on-demand throughput isn't supported. Retry your request with the ID or
+      ARN of an inference profile that contains this model.
+
+    The module's IAM policy already allows the underlying model in every
+    region and the inference-profile resource in this account, so switching
+    between the three forms requires only this variable; nothing else changes.
+  EOT
 }
 
 variable "golden_dataset_s3_uri" {

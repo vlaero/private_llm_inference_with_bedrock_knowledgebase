@@ -18,12 +18,45 @@ locals {
   golden_dataset_key    = replace(var.golden_dataset_s3_uri, "s3://${local.golden_dataset_bucket}/", "")
   golden_dataset_arn    = "arn:aws:s3:::${local.golden_dataset_bucket}/${local.golden_dataset_key}"
 
-  # Accept either a bare foundation-model ID or a full ARN (needed when the
-  # region requires a cross-region inference profile). The ARN form is passed
-  # straight through so IAM and the Lambda both pin to the same resource.
+  # Cross-region inference profile IDs carry a geographic prefix -- see
+  # https://docs.aws.amazon.com/bedrock/latest/userguide/cross-region-inference.html.
+  # They are not foundation-model IDs: the ARN shape differs (inference-profile
+  # resource, with an account segment, versus foundation-model with an empty
+  # account segment), and the IAM action targets the profile rather than the
+  # model.
+  inference_profile_prefixes = ["us.", "eu.", "apac.", "us-gov."]
+
+  is_inference_profile_id = anytrue([
+    for prefix in local.inference_profile_prefixes :
+    startswith(var.evaluation_model_id, prefix)
+  ])
+
+  # Three accepted forms for var.evaluation_model_id:
+  #
+  #   1. Full ARN (arn:...)              -- passed through unchanged
+  #   2. Cross-region inference profile  -- an ID prefixed us./eu./apac./us-gov.,
+  #                                         expanded to the inference-profile ARN
+  #                                         in this account and region
+  #   3. Bare foundation-model ID        -- expanded to the foundation-model ARN
+  #
+  # Form 2 exists because some models cannot be invoked on demand at all in
+  # some regions, only through an inference profile. The Nova family in
+  # ap-northeast-2 is one:
+  #
+  #   ValidationException: Invocation of model ID amazon.nova-lite-v1:0 with
+  #   on-demand throughput isn't supported. Retry your request with the ID or
+  #   ARN of an inference profile that contains this model.
+  #
+  # Treating the apac. form as a foundation-model ID (the previous behaviour,
+  # which only distinguished arn: from everything else) produced
+  # arn:aws:bedrock:<region>::foundation-model/apac.amazon.nova-lite-v1:0,
+  # which does not exist -- so the shorthand silently resolved to a resource
+  # the service rejects.
   evaluation_model_arn = (
     startswith(var.evaluation_model_id, "arn:")
     ? var.evaluation_model_id
+    : local.is_inference_profile_id
+    ? "arn:aws:bedrock:${var.aws_region}:${data.aws_caller_identity.current.account_id}:inference-profile/${var.evaluation_model_id}"
     : "arn:aws:bedrock:${var.aws_region}::foundation-model/${var.evaluation_model_id}"
   )
 }
@@ -502,12 +535,14 @@ resource "aws_iam_role_policy" "evaluate" {
       # -------------------------------------------------
       # Invoke the model used by RetrieveAndGenerate.
       #
-      # local.evaluation_model_arn is either the foundation-model ARN expanded
-      # from a bare model ID, or a cross-region inference-profile ARN supplied
-      # by the caller. An inference profile routes to the underlying
-      # foundation model in a peer region, whose ARN is region-scoped
-      # differently from the caller's region, so the second entry wildcards
-      # the region rather than the resource type.
+      # local.evaluation_model_arn is one of three forms -- see the comment on
+      # the local for which. All three end up covered here:
+      #
+      #   local.evaluation_model_arn       the exact resource named by config
+      #   arn:aws:bedrock:*::foundation-model/*
+      #                                    the underlying model, which is a
+      #                                    peer region when the config names a
+      #                                    cross-region inference profile
       # -------------------------------------------------
       {
         Sid    = "BedrockInvokeModel"
