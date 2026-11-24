@@ -14,51 +14,59 @@ locals {
     var.ecr_public_ecr_repository_prefix,
   ])
 
-  # Retention rules applied to every repository the cache creates.
-  #
-  # tagStatus is "any", not "untagged", on the retention rule: pull-through
-  # cache images are always tagged, so the usual untagged-only rule would
-  # expire almost nothing. countType is sinceImagePushed rather than
-  # imageCountMoreThan because upstream repos often publish a single moving
-  # tag per major version — a count rule either never fires on a small cache
-  # or deletes the tag you actually pull on a large one.
-  #
-  # Rule 1 still exists: a multi-arch pull leaves extra untagged manifests
-  # behind, and they cost storage for nothing.
-  cache_lifecycle_rules = [
-    {
-      priority    = 1
-      description = "Expire untagged manifests left behind by multi-arch pulls"
-      tag_status  = "untagged"
-      count_type  = "imageCountMoreThan"
-      count_unit  = "count"
-      count       = 1
-    },
-    {
-      priority    = 2
-      description = "Expire cached images not re-pulled in ${var.cache_image_retention_days} days"
-      tag_status  = "any"
-      count_type  = "sinceImagePushed"
-      count_unit  = "days"
-      count       = var.cache_image_retention_days
-    },
-  ]
-
   # The ECR lifecycle policy document, in the shape both the creation template
   # and aws_ecr_lifecycle_policy expect.
+  #
+  # tagStatus must be "tagged" or "untagged" here. The general lifecycle-policy
+  # API also documents "any", but CreateRepositoryCreationTemplate validates
+  # LifecyclePolicyText against a four-variant selection schema —
+  # tagged/untagged crossed with imageCountMoreThan/sinceImagePushed — so "any"
+  # matches none of them and the entire policy is rejected, failing all three
+  # templates at once:
+  #
+  #   Invalid parameter at 'LifecyclePolicyText' failed to satisfy constraint:
+  #   'Lifecycle policy validation failure: instance failed to match exactly
+  #   one schema (matched 0 out of 4)'
+  #
+  # Images in a pull-through cache are always tagged, so the age rule is
+  # expressed as "tagged". The tagged variants require a tag selector, and
+  # cached images share no literal prefix, so tagPatternList = ["*"] matches
+  # every tag. tagPrefixList would need a concrete list of prefixes.
+  #
+  # countType is sinceImagePushed rather than imageCountMoreThan because
+  # upstream repos often publish a single moving tag per major version — a
+  # count rule either never fires on a small cache or deletes the tag you
+  # actually pull on a large one.
+  #
+  # The retention window has a floor of 7 in the variable validation, so
+  # countNumber is always valid; there is no "disabled" sentinel to guard.
   cache_lifecycle_policy = jsonencode({
     rules = [
-      for r in local.cache_lifecycle_rules : {
-        rulePriority = r.priority
-        description  = r.description
+      {
+        # A multi-arch pull leaves extra untagged manifests behind, and they
+        # cost storage for nothing.
+        rulePriority = 1
+        description  = "Expire untagged manifests left behind by multi-arch pulls"
         selection = {
-          tagStatus   = r.tag_status
-          countType   = r.count_type
-          countUnit   = r.count_unit
-          countNumber = r.count
+          tagStatus   = "untagged"
+          countType   = "imageCountMoreThan"
+          countUnit   = "count"
+          countNumber = 1
         }
         action = { type = "expire" }
-      }
+      },
+      {
+        rulePriority = 2
+        description  = "Expire cached images not re-pulled in ${var.cache_image_retention_days} days"
+        selection = {
+          tagStatus      = "tagged"
+          tagPatternList = ["*"]
+          countType      = "sinceImagePushed"
+          countUnit      = "days"
+          countNumber    = var.cache_image_retention_days
+        }
+        action = { type = "expire" }
+      },
     ]
   })
 }
@@ -134,7 +142,7 @@ resource "aws_secretsmanager_secret" "ghcr" {
 
 # Populate the dockerhub Secret with the variables
 resource "aws_secretsmanager_secret_version" "docker_hub" {
-  secret_id     = aws_secretsmanager_secret.docker_hub.id
+  secret_id = aws_secretsmanager_secret.docker_hub.id
   secret_string = jsonencode({
     username    = trimspace(var.dockerhub_username)
     accessToken = trimspace(var.dockerhub_password)
@@ -143,7 +151,7 @@ resource "aws_secretsmanager_secret_version" "docker_hub" {
 
 # Populate the GHCR Secret with the variables
 resource "aws_secretsmanager_secret_version" "ghcr" {
-  secret_id     = aws_secretsmanager_secret.ghcr.id
+  secret_id = aws_secretsmanager_secret.ghcr.id
   secret_string = jsonencode({
     username    = trimspace(var.github_username)
     accessToken = trimspace(var.github_password)
