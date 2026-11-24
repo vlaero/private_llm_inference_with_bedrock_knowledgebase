@@ -36,8 +36,33 @@
 # commands ("--query: command not found"). Long invocations are therefore
 # single-line or assembled in arrays, and the SQL strings are stripped of CR
 # before use.
+#
+# IDENTIFIER HYGIENE: every value captured from the CLI goes through trim_cli
+# before use. AWS CLI v2 renders a JMESPath null as the literal text "None"
+# under --output text, so a capture that projects more than one field can
+# carry a second line. Passing that straight to --execution-arn yields:
+#
+#   ExecutionDoesNotExist: Execution Does Not Exist: 'arn:...:id
+#   None'
+#
+# which looks like a missing execution when the request never reached the
+# service. Query a single field, trim, and bracket-test the result.
 
 set -euo pipefail
+
+# Strip all whitespace and coerce the literal "None" to the empty string.
+#
+# ARNs, cluster identifiers and bucket names never contain whitespace, so
+# deleting it cannot corrupt a valid value; and "None" is CLI-v2's rendering
+# of a null projection, never a real identifier.
+trim_cli() {
+  local v
+  v=$(printf '%s' "${1:-}" | tr -d '[:space:]')
+  if [[ "$v" == "None" ]]; then
+    v=""
+  fi
+  printf '%s' "$v"
+}
 
 SELF="${BASH_SOURCE[0]:-}"
 if [[ -n "$SELF" && -f "$SELF" ]] && grep -q $'\r' "$SELF"; then
@@ -48,10 +73,18 @@ fi
 command -v jq >/dev/null 2>&1 || { echo "jq is required" >&2; exit 1; }
 command -v aws >/dev/null 2>&1 || { echo "the AWS CLI is required" >&2; exit 1; }
 
-if [[ "$(aws --version 2>&1)" != aws-cli/2* ]]; then
-  printf 'WARNING: AWS CLI v2 is required for --format-records-as; detected: %s\n' \
-    "$(aws --version 2>&1)" >&2
-fi
+# Captured rather than interpolated inline: the previous revision split this
+# printf across two lines with a trailing backslash, which is precisely the
+# construct the PORTABILITY note above forbids -- and which broke an earlier
+# run of this script.
+AWS_VERSION=$(aws --version 2>&1 || true)
+case "$AWS_VERSION" in
+  aws-cli/2*)
+    ;;
+  *)
+    printf 'WARNING: AWS CLI v2 is required for --format-records-as; detected: %s\n' "$AWS_VERSION" >&2
+    ;;
+esac
 
 REGION="${REGION:-ap-northeast-2}"
 KB_ID="${KB_ID:?set KB_ID to the knowledge base id}"
@@ -68,13 +101,15 @@ QUERY="${QUERY:-}"
 RESULTS_BUCKET="${RESULTS_BUCKET:-}"
 RESULTS_BUCKET="${RESULTS_BUCKET#arn:aws:s3:::}"
 RESULTS_BUCKET="${RESULTS_BUCKET%%/*}"
+RESULTS_BUCKET=$(trim_cli "$RESULTS_BUCKET")
 
 # Resolve the cluster by suffix rather than hard-coding a name: the identifier
 # is project/environment-derived and differs per deployment.
 if [[ -z "${CLUSTER_ID:-}" ]]; then
   CLUSTER_ID=$(aws rds describe-db-clusters --region "$REGION" --query "DBClusters[?contains(DBClusterIdentifier,'rag-cluster')].DBClusterIdentifier | [0]" --output text)
 fi
-if [[ -z "$CLUSTER_ID" || "$CLUSTER_ID" == "None" ]]; then
+CLUSTER_ID=$(trim_cli "$CLUSTER_ID")
+if [[ -z "$CLUSTER_ID" ]]; then
   echo "Could not resolve a RAG cluster in $REGION; set CLUSTER_ID explicitly." >&2
   exit 1
 fi
@@ -83,8 +118,10 @@ fi
 # with tabs, and splitting that back apart is one more thing to get wrong.
 CLUSTER_ARN=$(aws rds describe-db-clusters --region "$REGION" --db-cluster-identifier "$CLUSTER_ID" --query 'DBClusters[0].DBClusterArn' --output text)
 SECRET_ARN=$(aws rds describe-db-clusters --region "$REGION" --db-cluster-identifier "$CLUSTER_ID" --query 'DBClusters[0].MasterUserSecret.SecretArn' --output text)
+CLUSTER_ARN=$(trim_cli "$CLUSTER_ARN")
+SECRET_ARN=$(trim_cli "$SECRET_ARN")
 
-if [[ -z "$SECRET_ARN" || "$SECRET_ARN" == "None" ]]; then
+if [[ -z "$SECRET_ARN" ]]; then
   echo "Cluster $CLUSTER_ID has no RDS-managed master user secret; these checks need manage_master_user_password = true." >&2
   exit 1
 fi
@@ -325,25 +362,62 @@ fi
 echo
 echo "== 6. Step Functions executions for this pipeline =="
 SM_ARN=$(aws stepfunctions list-state-machines --region "$REGION" --query "stateMachines[?contains(name,'ingest-evaluate')].stateMachineArn | [0]" --output text 2>/dev/null || true)
-if [[ -z "$SM_ARN" || "$SM_ARN" == "None" ]]; then
-  echo "No ingest-evaluate state machine found in $REGION"
-else
-  aws stepfunctions list-executions --region "$REGION" --state-machine-arn "$SM_ARN" --max-items 5 --query 'executions[].[name,status,startDate,stopDate]' --output table
+SM_ARN=$(trim_cli "$SM_ARN")
 
-  # Newest execution in detail. Failure detail only exists when the ASL has
-  # the ErrorPath/CausePath Fail states from the polling-cap commit; see the
-  # definition check immediately below, which tells you whether to trust a
-  # null cause.
+if [[ -z "$SM_ARN" ]]; then
+  echo "No ingest-evaluate state machine found in $REGION"
+elif [[ "$SM_ARN" != arn:aws:states:* ]]; then
+  # A malformed capture is reported rather than passed to the CLI, where it
+  # would surface as a confusing ValidationException or, if it carried a
+  # trailing null, ExecutionDoesNotExist for an execution that exists.
+  echo "Resolved state machine ARN is not a valid ARN: '$SM_ARN'"
+  echo "This is a capture problem, not a deployment problem. The bracket"
+  echo "test below shows the raw value:"
+  printf '  <%s>\n' "$SM_ARN"
+else
+  EXECUTIONS_JSON=$(aws stepfunctions list-executions --region "$REGION" --state-machine-arn "$SM_ARN" --max-items 5 --query 'executions[].[name,status,startDate,stopDate]' --output json 2>/dev/null || true)
+
+  if [[ -z "$EXECUTIONS_JSON" || "$EXECUTIONS_JSON" == "[]" ]]; then
+    echo "No executions yet for $SM_ARN"
+  else
+    printf '%s' "$EXECUTIONS_JSON" | jq -r '(["NAME","STATUS","STARTED","STOPPED"] | @tsv),
+      (.[] | [(.[0] // "-"), (.[1] // "-"), (.[2] // "-"), (.[3] // "-")] | @tsv)' \
+      | column -t -s $'\t'
+  fi
+
+  # One field only: projecting a second field is how a capture ends up as
+  # "<arn>\nNone", which is rejected as a single malformed name.
   NEWEST_ARN=$(aws stepfunctions list-executions --region "$REGION" --state-machine-arn "$SM_ARN" --max-items 1 --query 'executions[0].executionArn' --output text 2>/dev/null || true)
-  if [[ -n "$NEWEST_ARN" && "$NEWEST_ARN" != "None" ]]; then
+  NEWEST_ARN=$(trim_cli "$NEWEST_ARN")
+
+  if [[ -z "$NEWEST_ARN" ]]; then
+    echo
+    echo "Could not resolve the newest execution ARN."
+  elif [[ "$NEWEST_ARN" != arn:aws:states:* ]]; then
+    echo
+    echo "Newest execution ARN failed validation: '$NEWEST_ARN'"
+  else
+    NEWEST_NAME="${NEWEST_ARN##*:}"
+
     echo
     echo "-- newest execution detail --"
-    aws stepfunctions describe-execution --region "$REGION" --execution-arn "$NEWEST_ARN" --query '{status:status,error:error,cause:cause,startDate:startDate,stopDate:stopDate}' --output json 2>/dev/null || true
+    echo "name: $NEWEST_NAME"
+
+    DETAIL_ARGS=(
+      --region "$REGION"
+      --execution-arn "$NEWEST_ARN"
+      --query '{status:status,error:error,cause:cause,startDate:startDate,stopDate:stopDate}'
+      --output json
+    )
+    aws stepfunctions describe-execution "${DETAIL_ARGS[@]}" 2>/dev/null || {
+      echo "describe-execution failed for:"
+      printf '  <%s>\n' "$NEWEST_ARN"
+    }
+
     echo
-    echo "Reproduce with:"
-    echo "  aws stepfunctions describe-execution --region $REGION \\"
-    echo "    --execution-arn $NEWEST_ARN \\"
-    echo "    --query '{status:status,error:error,cause:cause}' --output json"
+    echo "Reproduce with (single line on purpose -- a backslash continuation"
+    echo "here is how an ARN picks up a second line):"
+    echo "  aws stepfunctions describe-execution --region $REGION --execution-arn $NEWEST_ARN --query '{status:status,error:error,cause:cause}' --output json"
   fi
 
   # Distinguishes "the pipeline failed" from "the fix that explains failures
