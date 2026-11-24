@@ -17,7 +17,9 @@
 #                       ARN (or an ARN with a key appended) is trimmed to the
 #                       name.
 #   RESULTS_PREFIX      default evaluation-results
-#   GOLDEN_DATASET_URI  used to pick a real question for the retrieval probe
+#   GOLDEN_DATASET_URI  used to pick a real question for the retrieval probe,
+#                       and checked for existence in section 7
+#   EVAL_FUNCTION_NAME  default rag-pipeline-evaluate
 #   QUERY               overrides the retrieval probe question outright
 #
 # The cluster must have the Data API enabled, which it does:
@@ -57,6 +59,7 @@ DS_ID="${DS_ID:?set DS_ID to the data source id}"
 DB_NAME="${DB_NAME:-ragdb}"
 RESULTS_PREFIX="${RESULTS_PREFIX:-evaluation-results}"
 GOLDEN_DATASET_URI="${GOLDEN_DATASET_URI:-}"
+EVAL_FUNCTION_NAME="${EVAL_FUNCTION_NAME:-rag-pipeline-evaluate}"
 QUERY="${QUERY:-}"
 
 # Accept a bare name, a bare ARN, or an ARN with a key appended, and keep
@@ -129,10 +132,15 @@ echo "== 1. Ingestion job =="
 # arrives without a startedAt -- sort_by requires the expression to yield a
 # comparable value for every element, not just most of them.
 #
-# A null "description" means the job was started by a direct CLI/SDK call
-# rather than by the state machine, which stamps "Triggered by S3 document
-# upload batch". That matters when reading section 6: a hand-started job has
-# no execution behind it, so no evaluation runs afterwards either.
+# Two readings that need care:
+#   - description null means the job was started by a direct CLI/SDK call
+#     rather than by the state machine, which stamps "Triggered by S3 document
+#     upload batch". A hand-started job has no execution behind it, so no
+#     evaluation runs afterwards either.
+#   - indexed 0 with modified 0 and scanned > 0 is a no-op resync: Bedrock
+#     skipped every document because its content hash is unchanged. That is
+#     success, not failure, and it means the rows in section 2 are from an
+#     earlier job.
 JOBS_ARGS=(
   --region "$REGION"
   --knowledge-base-id "$KB_ID"
@@ -152,15 +160,21 @@ echo
 echo "== 2. Row shape =="
 # docs counts document_name, NOT metadata->>'x-amz-bedrock-kb-source-uri'.
 #
-# The RDS storage backend does not put the source identity in the metadata
-# column: it writes it into document_name -- a column the service populates of
-# its own accord, which is why schema_version 3 had to add it even though
-# field_mapping names only id/vector/chunk/metadata. metadata carries the
-# sidecar (*.metadata.json) fields instead, and is frequently the empty
-# object. Counting the source URI out of metadata therefore reported 0
-# documents on a fully indexed corpus, because count(DISTINCT ...) ignores
-# NULLs. document_name is also what location.s3Location.uri in a Retrieve
-# response is built from, so it is the correct column to count.
+# The RDS storage backend splits the source identity across two columns:
+#
+#   document_name    the object's bare file name, e.g. "agentic-ai-lens.pdf"
+#   metadata         the sidecar JSON, e.g. {"sourceUrl": "s3://bucket/key"}
+#
+# document_name is also what location.s3Location.uri in a Retrieve response is
+# built from, and it is populated by the service rather than from
+# field_mapping -- which is why schema_version 3 had to add the column even
+# though field_mapping names only id/vector/chunk/metadata. Counting it gives
+# the number of distinct documents.
+#
+# The earlier version of this check counted metadata->>'x-amz-bedrock-kb-source-uri',
+# a key the backend never writes, so count(DISTINCT ...) ignored every NULL row
+# and reported 0 documents on a fully indexed corpus. The correct key, when
+# reading metadata at all, is "sourceUrl".
 sql "SELECT count(*) AS chunks,
             count(DISTINCT document_name) AS docs,
             min(vector_dims(vector)) AS min_dim,
@@ -178,13 +192,20 @@ sql "SELECT min(length(chunk)) AS min_len,
      FROM bedrock_integration.bedrock_kb;"
 
 echo "== 2c. Document identity and metadata content =="
-# Confirms what section 2 relies on: one row per indexed document, carried in
-# document_name, and shows what metadata actually holds. empty_object_rows
-# equal to total_rows is normal and harmless -- it means no sidecar metadata
-# was supplied, not that ingestion lost data.
+# Shows what metadata actually holds. It is NOT expected to be empty: when the
+# corpus ships *.pdf.metadata.json sidecars (visible as
+# numberOfMetadataDocumentsScanned == numberOfDocumentsScanned on the job), the
+# backend copies those fields in, typically sourceUrl. empty_object_rows > 0
+# means no sidecar was supplied for some documents, which is harmless.
+#
+# metadata->>'sourceUrl' IS NOT NULL rather than the jsonb "?" existence
+# operator: "?" is also the conventional placeholder for a bind parameter, and
+# this statement is sent as plain SQL through the Data API. The ->> form is
+# unambiguous either way.
 sql "SELECT count(*) FILTER (WHERE jsonb_typeof(metadata) = 'object') AS object_rows,
             count(*) FILTER (WHERE metadata = '{}'::jsonb) AS empty_object_rows,
             count(*) FILTER (WHERE jsonb_typeof(metadata) = 'null') AS json_null_rows,
+            count(*) FILTER (WHERE metadata->>'sourceUrl' IS NOT NULL) AS rows_with_source_url,
             count(*) AS total_rows
      FROM bedrock_integration.bedrock_kb;"
 
@@ -237,7 +258,7 @@ echo
 echo "== 5. Latest evaluation =="
 if [[ -z "$RESULTS_BUCKET" ]]; then
   echo "RESULTS_BUCKET unset; skipping. Invoke the Lambda directly instead:"
-  echo "  aws lambda invoke --function-name rag-pipeline-evaluate --region $REGION \\"
+  echo "  aws lambda invoke --function-name $EVAL_FUNCTION_NAME --region $REGION \\"
   echo "    --payload '{\"ingestion_job_id\":\"<job-id>\"}' \\"
   echo "    --cli-binary-format raw-in-base64-out /dev/stdout"
 else
@@ -249,7 +270,7 @@ else
     echo "Cannot read bucket '$RESULTS_BUCKET' in $REGION."
     echo "It may not exist (check the name), or belong to another account."
     echo "Compare against the Lambda's own value:"
-    echo "  aws lambda get-function-configuration --function-name rag-pipeline-evaluate \\"
+    echo "  aws lambda get-function-configuration --function-name $EVAL_FUNCTION_NAME \\"
     echo "    --region $REGION --query 'Environment.Variables.RESULTS_BUCKET' --output text"
     RESULTS_BUCKET=""
   fi
@@ -286,10 +307,10 @@ if [[ -n "$RESULTS_BUCKET" ]]; then
     echo "(Expected until the evaluate Lambda has run at least once. The"
     echo " $PREFIX marker at the bucket root is not counted as a result.)"
     echo "Current contents:"
-    aws s3 ls "s3://$RESULTS_BUCKET/$PREFIX" --region "$REGION" || true
+    aws s3api list-objects-v2 --region "$REGION" --bucket "$RESULTS_BUCKET" --prefix "$PREFIX" --query 'Contents[].[Key,Size,LastModified]' --output table 2>/dev/null || true
     echo
     echo "Trigger an evaluation without waiting for an upload:"
-    echo "  aws lambda invoke --function-name rag-pipeline-evaluate \\"
+    echo "  aws lambda invoke --function-name $EVAL_FUNCTION_NAME \\"
     echo "    --region $REGION --cli-binary-format raw-in-base64-out \\"
     echo "    --payload '{\"ingestion_job_id\":\"<job-id>\"}' /dev/stdout"
   else
@@ -308,11 +329,72 @@ if [[ -z "$SM_ARN" || "$SM_ARN" == "None" ]]; then
   echo "No ingest-evaluate state machine found in $REGION"
 else
   aws stepfunctions list-executions --region "$REGION" --state-machine-arn "$SM_ARN" --max-items 5 --query 'executions[].[name,status,startDate,stopDate]' --output table
+
+  # Newest execution in detail. Failure detail only exists when the ASL has
+  # the ErrorPath/CausePath Fail states from the polling-cap commit; see the
+  # definition check immediately below, which tells you whether to trust a
+  # null cause.
+  NEWEST_ARN=$(aws stepfunctions list-executions --region "$REGION" --state-machine-arn "$SM_ARN" --max-items 1 --query 'executions[0].executionArn' --output text 2>/dev/null || true)
+  if [[ -n "$NEWEST_ARN" && "$NEWEST_ARN" != "None" ]]; then
+    echo
+    echo "-- newest execution detail --"
+    aws stepfunctions describe-execution --region "$REGION" --execution-arn "$NEWEST_ARN" --query '{status:status,error:error,cause:cause,startDate:startDate,stopDate:stopDate}' --output json 2>/dev/null || true
+    echo
+    echo "Reproduce with:"
+    echo "  aws stepfunctions describe-execution --region $REGION \\"
+    echo "    --execution-arn $NEWEST_ARN \\"
+    echo "    --query '{status:status,error:error,cause:cause}' --output json"
+  fi
+
+  # Distinguishes "the pipeline failed" from "the fix that explains failures
+  # has not been deployed yet". IngestionTimedOut only exists in the ASL once
+  # the polling cap and the ErrorPath/CausePath Fail states are applied; before
+  # that a failed execution reports a bare EvaluationFailed/IngestionFailed
+  # with no cause, which is indistinguishable from a genuine empty error.
   echo
-  echo "Oldest-first check: an execution that ENDED before the most recent"
-  echo "successful ingestion cannot reflect current code. Compare stopDate"
-  echo "above against section 1's started timestamp before reading a FAILED"
-  echo "row as a live defect, and inspect one with:"
-  echo "  aws stepfunctions describe-execution --region $REGION \\"
-  echo "    --execution-arn <arn> --query '{status:status,error:error,cause:cause}'"
+  echo "-- deployed definition check --"
+  DEFINITION=$(aws stepfunctions describe-state-machine --region "$REGION" --state-machine-arn "$SM_ARN" --query definition --output text 2>/dev/null || true)
+  if printf '%s' "$DEFINITION" | grep -q 'IngestionTimedOut'; then
+    echo "deployed ASL contains IngestionTimedOut: the polling cap and error-detail"
+    echo "Fail states are applied, so a null cause above is a real empty cause."
+  else
+    echo "deployed ASL does NOT contain IngestionTimedOut: the ASL changes are not"
+    echo "applied. A FAILED execution reports only a bare EvaluationFailed or"
+    echo "IngestionFailed with no cause until you run tofu apply and start a new"
+    echo "execution."
+  fi
+fi
+
+echo
+echo "== 7. Evaluate Lambda inputs =="
+# The handler catches per-item exceptions, so a wrong model ARN, throttling or
+# missing NAT egress still produces a report and a SUCCEEDED execution. A
+# FAILED execution therefore means the failure is OUTSIDE the per-item try --
+# the lambda:invoke call itself, load_golden_dataset(), s3.put_object(), or a
+# crash at import. These two checks cover the first two of those.
+aws lambda get-function-configuration --region "$REGION" --function-name "$EVAL_FUNCTION_NAME" --query '{env:Environment.Variables,timeout:Timeout,codeSha:CodeSha256,lastModified:LastModified}' --output json 2>/dev/null || {
+  echo "Cannot read $EVAL_FUNCTION_NAME in $REGION; set EVAL_FUNCTION_NAME."
+}
+
+if [[ -n "$GOLDEN_DATASET_URI" ]]; then
+  GOLDEN_BUCKET_PART="${GOLDEN_DATASET_URI#s3://}"
+  GOLDEN_BUCKET="${GOLDEN_BUCKET_PART%%/*}"
+  GOLDEN_KEY="${GOLDEN_BUCKET_PART#*/}"
+
+  echo
+  echo "golden dataset: s3://$GOLDEN_BUCKET/$GOLDEN_KEY"
+  # head-object is read as the caller, not the Lambda's role, so this proves
+  # existence and readability separately from the Lambda's s3:GetObject grant
+  # on local.golden_dataset_arn. A 404 here fails the job before any question
+  # runs, in under a second, which matches a FAILED execution that stops about
+  # 30 s after starting (the polling wait) rather than after a long run.
+  if aws s3api head-object --region "$REGION" --bucket "$GOLDEN_BUCKET" --key "$GOLDEN_KEY" --query '{size:ContentLength,lastModified:LastModified,etag:ETag}' --output json 2>/dev/null; then
+    echo "object exists and is readable by the current principal."
+  else
+    echo "object is missing or not readable by the current principal."
+    echo "Either the URI is wrong or the bucket lives in another account. Note"
+    echo "the Lambda's own grant is scoped to exactly this object (see"
+    echo "local.golden_dataset_arn in modules/rag-pipeline/main.tf), so a"
+    echo "corrected URI also changes the IAM policy."
+  fi
 fi
