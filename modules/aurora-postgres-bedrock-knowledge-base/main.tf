@@ -299,7 +299,12 @@ resource "null_resource" "init_db_schema" {
     #       GIN index.
     #   2 = added the tsvector GIN index on the text field, required by
     #       Bedrock's RDS storage backend ("chunk column must be indexed").
-    schema_version = "2"
+    #   3 = added the document_name column. Bedrock writes it even though the
+    #       knowledge base's field_mapping names only id/vector/chunk/metadata,
+    #       and pgvector rejected every insert with SQLState 42703
+    #       (undefined_column) until it existed. See the note above the
+    #       ALTER TABLE below.
+    schema_version = "3"
   }
 
   provisioner "local-exec" {
@@ -337,12 +342,39 @@ resource "null_resource" "init_db_schema" {
         --database "${var.database_name}" \
         --sql "CREATE SCHEMA IF NOT EXISTS bedrock_integration;"
 
+      # document_name is nullable on purpose: it is not part of the field
+      # mapping, so Bedrock decides what to put in it (it is the column it
+      # derives from the source document's name / metadata sidecar). Declaring
+      # it NOT NULL or giving it a default would impose a constraint the
+      # service does not know about.
       aws rds-data execute-statement \
         --region "${var.aws_region}" \
         --resource-arn "${aws_rds_cluster.rag_db.arn}" \
         --secret-arn "${aws_rds_cluster.rag_db.master_user_secret[0].secret_arn}" \
         --database "${var.database_name}" \
-        --sql "CREATE TABLE IF NOT EXISTS bedrock_integration.bedrock_kb (id UUID PRIMARY KEY, chunk TEXT NOT NULL, vector VECTOR(${local.vector_dimension}) NOT NULL, metadata JSONB);"
+        --sql "CREATE TABLE IF NOT EXISTS bedrock_integration.bedrock_kb (id UUID PRIMARY KEY, chunk TEXT NOT NULL, vector VECTOR(${local.vector_dimension}) NOT NULL, metadata JSONB, document_name TEXT);"
+
+      # CREATE TABLE IF NOT EXISTS is a no-op against a table that already
+      # exists, so the column has to be added separately for any cluster
+      # created before schema_version 3. ADD COLUMN IF NOT EXISTS makes this
+      # idempotent, which is what the always-re-run provisioner needs.
+      #
+      # Why the column is required at all: ingest was failing with
+      #
+      #   ERROR: column "document_name" of relation "bedrock_kb" does not
+      #   exist; SQLState: 42703
+      #
+      # for all 20 documents while the knowledge base's field_mapping named
+      # only id/vector/chunk/metadata and aws_bedrockagent_knowledge_base
+      # showed no drift. Bedrock therefore writes document_name of its own
+      # accord rather than from field_mapping, and the table has to carry it.
+      # Nothing in the retrieval path reads it.
+      aws rds-data execute-statement \
+        --region "${var.aws_region}" \
+        --resource-arn "${aws_rds_cluster.rag_db.arn}" \
+        --secret-arn "${aws_rds_cluster.rag_db.master_user_secret[0].secret_arn}" \
+        --database "${var.database_name}" \
+        --sql "ALTER TABLE bedrock_integration.bedrock_kb ADD COLUMN IF NOT EXISTS document_name TEXT;"
 
       # Re-assert the column type. pgvector has no cast between different
       # vector dimensions, so when the existing column already matches this
@@ -428,6 +460,12 @@ resource "aws_bedrockagent_knowledge_base" "rag_kb" {
       # Bedrock's RDS storage backend expects the column mapping in a
       # dedicated field_mapping block. primary_key_field is required and
       # must match the table's primary key (id UUID in the schema step).
+      #
+      # This block is not the complete set of columns Bedrock touches: it
+      # writes document_name as well, which is why that column exists in the
+      # schema step even though it cannot be named here. field_mapping has
+      # exactly four slots in the provider schema, so a column the service
+      # writes of its own accord has to be declared in the table instead.
       field_mapping {
         primary_key_field = "id"
         vector_field      = "vector"
