@@ -128,6 +128,11 @@ echo "== 1. Ingestion job =="
 # to_string() around startedAt keeps sort_by() from erroring if a summary
 # arrives without a startedAt -- sort_by requires the expression to yield a
 # comparable value for every element, not just most of them.
+#
+# A null "description" means the job was started by a direct CLI/SDK call
+# rather than by the state machine, which stamps "Triggered by S3 document
+# upload batch". That matters when reading section 6: a hand-started job has
+# no execution behind it, so no evaluation runs afterwards either.
 JOBS_ARGS=(
   --region "$REGION"
   --knowledge-base-id "$KB_ID"
@@ -145,8 +150,19 @@ fi
 echo
 
 echo "== 2. Row shape =="
+# docs counts document_name, NOT metadata->>'x-amz-bedrock-kb-source-uri'.
+#
+# The RDS storage backend does not put the source identity in the metadata
+# column: it writes it into document_name -- a column the service populates of
+# its own accord, which is why schema_version 3 had to add it even though
+# field_mapping names only id/vector/chunk/metadata. metadata carries the
+# sidecar (*.metadata.json) fields instead, and is frequently the empty
+# object. Counting the source URI out of metadata therefore reported 0
+# documents on a fully indexed corpus, because count(DISTINCT ...) ignores
+# NULLs. document_name is also what location.s3Location.uri in a Retrieve
+# response is built from, so it is the correct column to count.
 sql "SELECT count(*) AS chunks,
-            count(DISTINCT metadata->>'x-amz-bedrock-kb-source-uri') AS docs,
+            count(DISTINCT document_name) AS docs,
             min(vector_dims(vector)) AS min_dim,
             max(vector_dims(vector)) AS max_dim,
             count(*) FILTER (WHERE chunk IS NULL OR btrim(chunk) = '') AS empty_chunks,
@@ -160,6 +176,25 @@ sql "SELECT min(length(chunk)) AS min_len,
             max(length(chunk)) AS max_len,
             count(*) FILTER (WHERE length(chunk) < 50) AS suspiciously_short
      FROM bedrock_integration.bedrock_kb;"
+
+echo "== 2c. Document identity and metadata content =="
+# Confirms what section 2 relies on: one row per indexed document, carried in
+# document_name, and shows what metadata actually holds. empty_object_rows
+# equal to total_rows is normal and harmless -- it means no sidecar metadata
+# was supplied, not that ingestion lost data.
+sql "SELECT count(*) FILTER (WHERE jsonb_typeof(metadata) = 'object') AS object_rows,
+            count(*) FILTER (WHERE metadata = '{}'::jsonb) AS empty_object_rows,
+            count(*) FILTER (WHERE jsonb_typeof(metadata) = 'null') AS json_null_rows,
+            count(*) AS total_rows
+     FROM bedrock_integration.bedrock_kb;"
+
+sql "SELECT document_name,
+            count(*) AS chunks,
+            left(min(metadata::text), 200) AS metadata_sample
+     FROM bedrock_integration.bedrock_kb
+     GROUP BY document_name
+     ORDER BY chunks DESC
+     LIMIT 10;"
 
 echo "== 3. Index definitions (names are not enough) =="
 sql "SELECT indexname, indexdef
@@ -176,12 +211,13 @@ sql "SELECT indexrelid::regclass::text AS index, indisvalid, indisready
 echo "== 4. Retrieval probe =="
 if [[ -z "$QUERY" && -n "$GOLDEN_DATASET_URI" ]]; then
   # First question in the golden set -- a query the corpus should answer.
-  # Tolerates both a missing object and a principal without s3:GetObject on
-  # it: the probe then falls back to the default question instead of dying
-  # under set -o pipefail.
-  QUERY=$(aws s3 cp "$GOLDEN_DATASET_URI" - --region "$REGION" 2>/dev/null \
-    | jq -r 'select(.question != null) | .question' 2>/dev/null \
-    | head -1 || true)
+  # The download is captured first and parsed second so that a missing object
+  # or a principal without s3:GetObject on it degrades to the fallback
+  # question instead of dying under set -o pipefail.
+  GOLDEN_TEXT=$(aws s3 cp "$GOLDEN_DATASET_URI" - --region "$REGION" 2>/dev/null || true)
+  if [[ -n "$GOLDEN_TEXT" ]]; then
+    QUERY=$(printf '%s' "$GOLDEN_TEXT" | jq -r 'select(.question != null) | .question' 2>/dev/null | head -1 || true)
+  fi
 fi
 QUERY="${QUERY:-How should I organise my AWS environment?}"
 echo "query: $QUERY"
@@ -206,9 +242,10 @@ if [[ -z "$RESULTS_BUCKET" ]]; then
   echo "    --cli-binary-format raw-in-base64-out /dev/stdout"
 else
   # head-bucket distinguishes "wrong name" from "correct name, nothing in the
-  # prefix yet" -- 403 means the bucket exists in another account, which the
-  # list-objects call below would otherwise report as an empty prefix.
-  if ! aws s3api head-bucket --region "$REGION" --bucket "$RESULTS_BUCKET" 2>/dev/null; then
+  # prefix yet". Its stdout is discarded as well as its stderr: newer CLI
+  # versions print a bucket summary object on success, which would otherwise
+  # appear in the middle of this report.
+  if ! aws s3api head-bucket --region "$REGION" --bucket "$RESULTS_BUCKET" >/dev/null 2>&1; then
     echo "Cannot read bucket '$RESULTS_BUCKET' in $REGION."
     echo "It may not exist (check the name), or belong to another account."
     echo "Compare against the Lambda's own value:"
@@ -219,17 +256,48 @@ else
 fi
 
 if [[ -n "$RESULTS_BUCKET" ]]; then
-  # JMESPath sort_by() raises on a null Contents (empty prefix), and set -e
-  # would abort the whole script on that. The || true keeps it a soft miss.
-  KEY=$(aws s3api list-objects-v2 --region "$REGION" --bucket "$RESULTS_BUCKET" --prefix "${RESULTS_PREFIX%/}/" --query 'reverse(sort_by(Contents,&LastModified))[0].Key' --output text 2>/dev/null || true)
-  if [[ -z "$KEY" || "$KEY" == "None" ]]; then
-    echo "No objects under s3://$RESULTS_BUCKET/${RESULTS_PREFIX%/}/"
-    echo "(Expected if no evaluation has run. The zero-byte folder marker"
-    echo " evaluation-results/ at the bucket root does not match the prefix.)"
+  PREFIX="${RESULTS_PREFIX%/}/"
+
+  # Folder markers are excluded by two independent tests, size > 0 and a key
+  # that does not end in "/". The evaluation-results module creates a
+  # zero-byte evaluation-results/ marker at the bucket root, and until a real
+  # report exists that marker is the newest object under the prefix -- so a
+  # naive newest-object lookup selected it, downloaded it, and piped an empty
+  # body into jq. Both tests are kept because either alone has a failure
+  # mode: a hand-created marker can carry a non-zero body, and a non-folder
+  # zero-byte object is still not a report.
+  OBJECTS_ARGS=(
+    --region "$REGION"
+    --bucket "$RESULTS_BUCKET"
+    --prefix "$PREFIX"
+    --query 'Contents[].{Key:Key,Size:Size,LastModified:LastModified}'
+    --output json
+  )
+  OBJECTS_JSON=$(aws s3api list-objects-v2 "${OBJECTS_ARGS[@]}" 2>/dev/null || true)
+
+  KEY=$(printf '%s' "${OBJECTS_JSON:-null}" | jq -r '(. // [])
+    | map(select(.Size > 0 and ((.Key | endswith("/")) | not)))
+    | sort_by(.LastModified)
+    | last
+    | .Key // empty' 2>/dev/null || true)
+
+  if [[ -z "$KEY" ]]; then
+    echo "No evaluation result objects under s3://$RESULTS_BUCKET/$PREFIX yet."
+    echo "(Expected until the evaluate Lambda has run at least once. The"
+    echo " $PREFIX marker at the bucket root is not counted as a result.)"
+    echo "Current contents:"
+    aws s3 ls "s3://$RESULTS_BUCKET/$PREFIX" --region "$REGION" || true
+    echo
+    echo "Trigger an evaluation without waiting for an upload:"
+    echo "  aws lambda invoke --function-name rag-pipeline-evaluate \\"
+    echo "    --region $REGION --cli-binary-format raw-in-base64-out \\"
+    echo "    --payload '{\"ingestion_job_id\":\"<job-id>\"}' /dev/stdout"
   else
     echo "s3://$RESULTS_BUCKET/$KEY"
-    aws s3 cp "s3://$RESULTS_BUCKET/$KEY" - --region "$REGION" \
-      | jq '{aggregate: .aggregate, metadata: .metadata, zero_citation_items: ([.results[] | select(.citation_count == 0)] | length), errored_items: ([.results[] | select(.error != null)] | length)}'
+    # Captured then parsed, rather than piped: a truncated or non-JSON body
+    # then reports an empty report instead of aborting under pipefail.
+    REPORT=$(aws s3 cp "s3://$RESULTS_BUCKET/$KEY" - --region "$REGION" 2>/dev/null || true)
+    printf '%s' "$REPORT" | jq '{aggregate: .aggregate, metadata: .metadata, zero_citation_items: ([.results[] | select(.citation_count == 0)] | length), errored_items: ([.results[] | select(.error != null)] | length), first_error: ([.results[] | select(.error != null) | .error] | first)}'
   fi
 fi
 
@@ -240,4 +308,11 @@ if [[ -z "$SM_ARN" || "$SM_ARN" == "None" ]]; then
   echo "No ingest-evaluate state machine found in $REGION"
 else
   aws stepfunctions list-executions --region "$REGION" --state-machine-arn "$SM_ARN" --max-items 5 --query 'executions[].[name,status,startDate,stopDate]' --output table
+  echo
+  echo "Oldest-first check: an execution that ENDED before the most recent"
+  echo "successful ingestion cannot reflect current code. Compare stopDate"
+  echo "above against section 1's started timestamp before reading a FAILED"
+  echo "row as a live defect, and inspect one with:"
+  echo "  aws stepfunctions describe-execution --region $REGION \\"
+  echo "    --execution-arn <arn> --query '{status:status,error:error,cause:cause}'"
 fi
