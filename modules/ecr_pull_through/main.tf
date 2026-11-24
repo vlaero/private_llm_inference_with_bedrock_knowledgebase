@@ -14,39 +14,45 @@ locals {
     var.ecr_public_ecr_repository_prefix,
   ])
 
-  # The ECR lifecycle policy document, in the shape both the creation template
-  # and aws_ecr_lifecycle_policy expect.
+  # Lifecycle rules applied to every repository the cache creates.
   #
-  # tagStatus must be "tagged" or "untagged" here. The general lifecycle-policy
-  # API also documents "any", but CreateRepositoryCreationTemplate validates
-  # LifecyclePolicyText against a four-variant selection schema —
-  # tagged/untagged crossed with imageCountMoreThan/sinceImagePushed — so "any"
-  # matches none of them and the entire policy is rejected, failing all three
-  # templates at once:
+  # The default is deliberately the most conservative document the API can be
+  # expected to accept: one untagged rule, no `description`, no tag selector.
+  # That is because CreateRepositoryCreationTemplate rejects policies with:
   #
   #   Invalid parameter at 'LifecyclePolicyText' failed to satisfy constraint:
   #   'Lifecycle policy validation failure: instance failed to match exactly
   #   one schema (matched 0 out of 4)'
   #
-  # Images in a pull-through cache are always tagged, so the age rule is
-  # expressed as "tagged". The tagged variants require a tag selector, and
-  # cached images share no literal prefix, so tagPatternList = ["*"] matches
-  # every tag. tagPrefixList would need a concrete list of prefixes.
+  # "matched 0 out of 4" is a oneOf schema failure: the policy is validated
+  # against four `selection` variants (tagged/untagged crossed with
+  # imageCountMoreThan/sinceImagePushed) and matched none. Both the original
+  # document (tagStatus = "any", which the general lifecycle-policy API accepts
+  # but this endpoint does not) and the revision that used
+  # tagStatus = "tagged" + tagPatternList failed with the identical message, so
+  # the offending field is one common to both: either the `description` key, or
+  # a tag selector that this API's model does not know about
+  # (tagPatternList postdates repository creation templates, so its swagger
+  # model may only carry tagPrefixList).
   #
-  # countType is sinceImagePushed rather than imageCountMoreThan because
-  # upstream repos often publish a single moving tag per major version — a
-  # count rule either never fires on a small cache or deletes the tag you
-  # actually pull on a large one.
+  # Rather than guess a third time, this revision:
+  #   - drops `description` from the default document,
+  #   - never emits tagPatternList, and
+  #   - only emits a tagged/age rule when the caller supplies concrete tag
+  #     prefixes via cache_lifecycle_tag_prefixes, in which case it uses
+  #     tagPrefixList.
   #
-  # The retention window has a floor of 7 in the variable validation, so
-  # countNumber is always valid; there is no "disabled" sentinel to guard.
-  cache_lifecycle_policy = jsonencode({
-    rules = [
+  # If you want the age rule back for arbitrary tags, probe the accepted shape
+  # first (see the comment on var.cache_lifecycle_policy_json), then either set
+  # cache_lifecycle_tag_prefixes or supply the whole document via
+  # cache_lifecycle_policy_json.
+  cache_lifecycle_rules = concat(
+    [
       {
         # A multi-arch pull leaves extra untagged manifests behind, and they
-        # cost storage for nothing.
+        # cost storage for nothing. Expiring them is safe: no pull resolves to
+        # an untagged manifest.
         rulePriority = 1
-        description  = "Expire untagged manifests left behind by multi-arch pulls"
         selection = {
           tagStatus   = "untagged"
           countType   = "imageCountMoreThan"
@@ -55,20 +61,34 @@ locals {
         }
         action = { type = "expire" }
       },
+    ],
+    length(var.cache_lifecycle_tag_prefixes) > 0 ? [
       {
+        # sinceImagePushed rather than imageCountMoreThan because upstream
+        # repos often publish a single moving tag per major version — a count
+        # rule either never fires on a small cache or deletes the tag you
+        # actually pull on a large one.
         rulePriority = 2
-        description  = "Expire cached images not re-pulled in ${var.cache_image_retention_days} days"
         selection = {
-          tagStatus      = "tagged"
-          tagPatternList = ["*"]
-          countType      = "sinceImagePushed"
-          countUnit      = "days"
-          countNumber    = var.cache_image_retention_days
+          tagStatus     = "tagged"
+          tagPrefixList = var.cache_lifecycle_tag_prefixes
+          countType     = "sinceImagePushed"
+          countUnit     = "days"
+          countNumber   = var.cache_image_retention_days
         }
         action = { type = "expire" }
       },
-    ]
-  })
+    ] : [],
+  )
+
+  # A full-document override wins, so a caller can adopt a shape this module
+  # does not generate — for example tagPatternList, if the API turns out to
+  # accept it — without a code change.
+  cache_lifecycle_policy = (
+    var.cache_lifecycle_policy_json != null
+    ? var.cache_lifecycle_policy_json
+    : jsonencode({ rules = local.cache_lifecycle_rules })
+  )
 }
 
 # Seeds the lifecycle policy into every repository the pull-through cache
@@ -102,11 +122,8 @@ resource "aws_ecr_repository_creation_template" "pull_through" {
   }
 
   # An argument, not a nested block: the provider schema declares this as a
-  # JSON string. It was written as a block in the previous revision and
+  # JSON string. It was written as a block in an earlier revision and
   # rejected with "Blocks of type lifecycle_policy are not expected here".
-  # local.cache_lifecycle_policy holds the finished document, so this is a
-  # straight assignment. repository_policy is a string argument too, if one is
-  # ever needed here.
   lifecycle_policy = local.cache_lifecycle_policy
 
   # Tagging through the template is the only way the cached repositories get
