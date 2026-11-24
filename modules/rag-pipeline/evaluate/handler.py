@@ -40,6 +40,30 @@ QUESTION_FIELDS = (
     "prompt",
 )
 
+# "response" is last but not least.
+#
+# The corpus dataset in use at the time of writing has these keys:
+#
+#   id, user_input, response, retrieved_contexts
+#
+# which is the RAGAS evaluation-dataset shape. In that convention "response"
+# is a previously GENERATED answer rather than a human-authored ground truth,
+# so scoring against it compares the live pipeline to a recorded run. That is
+# a regression baseline, not a correctness oracle: a non-zero
+# avg_token_overlap means "still answers like the baseline", and 1.0 would
+# mean "identical text", which is a stronger claim than correctness.
+#
+# It belongs in the list because omitting it was worse: with no matching
+# answer field every item scored against expected_answer = "", and all three
+# metrics were structurally 0.0 no matter what the pipeline produced. A
+# measurement that cannot vary is more misleading than one with an
+# interpretation caveat, and the caveat is now recorded in the aggregate via
+# reference_answers_present.
+#
+# "retrieved_contexts" is deliberately NOT used. It overlaps with what the
+# knowledge base returns, but comparing retrieved chunks to it is a
+# context-recall metric, not an answer metric, and mixing the two into one
+# report would make neither number interpretable.
 ANSWER_FIELDS = (
     "answer",
     "expected_answer",
@@ -49,6 +73,7 @@ ANSWER_FIELDS = (
     "ground_truth",
     "expected",
     "output",
+    "response",
 )
 
 
@@ -165,6 +190,11 @@ def simple_score(expected: str, generated: str) -> dict:
     """
     Very basic scoring – replace later with proper metrics
     (token overlap, LLM-as-judge, RAGAS-style, etc.).
+
+    Note the empty-expected behaviour, which is why the caller guards against
+    an all-empty reference set before reporting these numbers as a score:
+    exact_match is False, contains_expected is False, and token_overlap is
+    0.0 for every item. All three are constants, not measurements.
     """
     expected_norm = expected.lower().strip()
     generated_norm = generated.lower().strip()
@@ -271,11 +301,31 @@ def handler(event: dict, context) -> dict:
 
     # 3. Aggregate metrics
     scored = [r for r in results if r["scores"] is not None]
+    with_reference = sum(1 for r in scored if r["expected_answer"])
+
+    # Distinct from the empty-results case above: the pipeline ran, answers
+    # were generated, but nothing to compare them against. Do NOT raise --
+    # citation_count is still meaningful, and a dataset without references is
+    # a legitimate if weaker evaluation. Say so loudly instead, because the
+    # alternative is a report whose three headline metrics are all 0.0 and
+    # look like a total pipeline failure.
+    if scored and with_reference == 0:
+        print(
+            "WARNING: no scored item carried a reference answer "
+            f"(looked for {list(ANSWER_FIELDS)}). "
+            "exact_match_rate and avg_token_overlap are structurally 0.0 here "
+            "because there is nothing to compare against -- treat them as "
+            "unmeasured, not as a low score. citation_count in each result is "
+            "still meaningful."
+        )
+
     aggregate = {
         "total_questions": len(results),
         "successful": len(scored),
         "failed": len(results) - len(scored),
         "skipped": skipped,
+        "reference_answers_present": with_reference,
+        "scored_without_reference": len(scored) - with_reference,
         "exact_match_rate": round(
             sum(1 for r in scored if r["scores"]["exact_match"]) / max(len(scored), 1), 4
         ),
