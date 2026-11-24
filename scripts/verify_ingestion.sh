@@ -442,22 +442,44 @@ else
     echo "  aws stepfunctions describe-execution --region $REGION --execution-arn $NEWEST_ARN --query '{status:status,error:error,cause:cause}' --output json"
   fi
 
-  # Distinguishes "the pipeline failed" from "the fix that explains failures
-  # has not been deployed yet". IngestionTimedOut only exists in the ASL once
-  # the polling cap and the ErrorPath/CausePath Fail states are applied; before
-  # that a failed execution reports a bare EvaluationFailed/IngestionFailed
-  # with no cause, which is indistinguishable from a genuine empty error.
+  # ORDER MATTERS. NormalizeStart is tested FIRST because it is the only
+  # marker unique to the fixed revision: IngestionTimedOut appears in both
+  # revisions, and the camelCase probe below can match a Comment string --
+  # the fixed ASL documents the old broken path in NormalizeStart's comment,
+  # so a naive 'ingestionJob\.' test would report a false positive against a
+  # correct deployment.
+  #
+  #   NormalizeStart   present only in the revision that flattens the
+  #                    PascalCase startIngestionJob response into $.job.
+  #   ingestionJob.    a raw camelCase path, present only in the broken
+  #                    revision (or its documentation).
+  #
+  # Both are greps over the deployed definition, so they describe what will
+  # run next, not what has run.
   echo
   echo "-- deployed definition check --"
   DEFINITION=$(aws stepfunctions describe-state-machine --region "$REGION" --state-machine-arn "$SM_ARN" --query definition --output text 2>/dev/null || true)
-  if printf '%s' "$DEFINITION" | grep -q 'IngestionTimedOut'; then
-    echo "deployed ASL contains IngestionTimedOut: the polling cap and error-detail"
-    echo "Fail states are applied, so a null cause above is a real empty cause."
+
+  if printf '%s' "$DEFINITION" | grep -q 'NormalizeStart'; then
+    echo "deployed ASL contains NormalizeStart: the SDK response is normalised"
+    echo "into \$.job, so a States.Runtime failure above is NOT a casing problem"
+    echo "and the cause above is the real one."
+  elif printf '%s' "$DEFINITION" | grep -q 'ingestionJob\.'; then
+    echo "deployed ASL contains a raw camelCase path (ingestionJob.) and no"
+    echo "NormalizeStart. The generic aws-sdk:bedrockagent integration returns"
+    echo "PascalCase keys, so GetIngestionJob fails with States.Runtime about"
+    echo "30 s into the execution and RunEvaluation is never reached. Apply the"
+    echo "ASL with the NormalizeStart state and start a new execution."
+  elif printf '%s' "$DEFINITION" | grep -q 'IngestionTimedOut'; then
+    echo "deployed ASL has the polling cap but no NormalizeStart state. Either"
+    echo "the definition predates the casing fix, or it was edited by hand."
+    echo "Run tofu apply and compare describe-state-machine against"
+    echo "templates/ingest_evaluate.asl.json.tftpl."
   else
-    echo "deployed ASL does NOT contain IngestionTimedOut: the ASL changes are not"
-    echo "applied. A FAILED execution reports only a bare EvaluationFailed or"
-    echo "IngestionFailed with no cause until you run tofu apply and start a new"
-    echo "execution."
+    echo "deployed ASL does NOT contain IngestionTimedOut: the ASL changes are"
+    echo "not applied. A FAILED execution reports only a bare"
+    echo "EvaluationFailed or IngestionFailed with no cause until you run"
+    echo "tofu apply and start a new execution."
   fi
 fi
 
