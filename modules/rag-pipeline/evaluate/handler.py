@@ -3,6 +3,7 @@ import os
 import boto3
 import datetime
 from urllib.parse import urlparse
+from botocore.exceptions import ClientError
 
 bedrock_agent_runtime = boto3.client("bedrock-agent-runtime")
 s3 = boto3.client("s3")
@@ -21,14 +22,57 @@ def parse_s3_uri(uri: str) -> tuple[str, str]:
     return parsed.netloc, parsed.path.lstrip("/")
 
 def load_golden_dataset(uri: str) -> list[dict]:
+    """
+    Read the JSONL golden dataset from S3.
+
+    Both failure modes below are configuration errors, and both are raised
+    rather than swallowed. This function runs BEFORE the per-item loop, so an
+    exception here fails the whole invocation, which the state machine's
+    RunEvaluation catch turns into EvaluationFailed. That is deliberate: if the
+    dataset cannot be read, producing a report full of per-item errors would
+    hide the misconfiguration behind an aggregate that looks like a retrieval
+    problem.
+    """
     bucket, key = parse_s3_uri(uri)
-    response = s3.get_object(Bucket=bucket, Key=key)
+
+    # A trailing slash means the value is a bucket prefix, not an object key.
+    # get_object() would raise NoSuchKey, which says nothing about the cause;
+    # this message names it. It is the failure mode produced by setting
+    # var.golden_dataset_s3_uri to the folder that contains the dataset.
+    if not key or key.endswith("/"):
+        raise ValueError(
+            f"GOLDEN_DATASET_URI points at a prefix, not an object: {uri!r} "
+            f"(bucket={bucket!r}, key={key!r}). "
+            "Set var.golden_dataset_s3_uri to the full object URI, e.g. "
+            "s3://<bucket>/<prefix>/aws_rag_golden_dataset.jsonl. "
+            "s3:GetObject in the evaluate role is scoped to that exact object "
+            "via local.golden_dataset_arn, so a prefix would not be readable "
+            "even if the key existed."
+        )
+
+    try:
+        response = s3.get_object(Bucket=bucket, Key=key)
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "unknown")
+        raise RuntimeError(
+            f"cannot read the golden dataset s3://{bucket}/{key} ({code}). "
+            "If the code is NoSuchKey the key is wrong; if it is AccessDenied "
+            "the object is real but outside the evaluate role's s3:GetObject "
+            "grant, which is pinned to local.golden_dataset_arn derived from "
+            "var.golden_dataset_s3_uri -- so fixing the variable also fixes "
+            "the policy, but both require an apply."
+        ) from exc
+
     content = response["Body"].read().decode("utf-8")
 
     items = []
     for line in content.strip().splitlines():
         if line.strip():
             items.append(json.loads(line))
+
+    if not items:
+        raise ValueError(f"golden dataset {uri!r} contains no records")
+
     return items
 
 def retrieve_and_generate(question: str, knowledge_base_id: str) -> dict:
@@ -96,8 +140,12 @@ def handler(event: dict, context) -> dict:
         raise ValueError("golden_dataset_uri is required")
 
     # 1. Load golden dataset
+    #
+    # Not wrapped in a try: see the docstring on load_golden_dataset. A
+    # configuration error here should fail the execution, not be reported as
+    # a dataset full of per-question errors.
     golden_items = load_golden_dataset(golden_uri)
-    print(f"Loaded {len(golden_items)} golden items")
+    print(f"Loaded {len(golden_items)} golden items from {golden_uri}")
 
     # 2. Run evaluation
     results = []

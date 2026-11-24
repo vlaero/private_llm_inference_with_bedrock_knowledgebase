@@ -18,7 +18,8 @@
 #                       name.
 #   RESULTS_PREFIX      default evaluation-results
 #   GOLDEN_DATASET_URI  used to pick a real question for the retrieval probe,
-#                       and checked for existence in section 7
+#                       and compared against the Lambda's own value in
+#                       section 7
 #   EVAL_FUNCTION_NAME  default rag-pipeline-evaluate
 #   QUERY               overrides the retrieval probe question outright
 #
@@ -38,26 +39,41 @@
 # before use.
 #
 # IDENTIFIER HYGIENE: every value captured from the CLI goes through trim_cli
-# before use. AWS CLI v2 renders a JMESPath null as the literal text "None"
-# under --output text, so a capture that projects more than one field can
-# carry a second line. Passing that straight to --execution-arn yields:
+# before use, and every single-value capture uses --max-results (server-side
+# limit) rather than --max-items (client-side pagination).
+#
+# Two independent ways a capture can end up as more than one line:
+#
+#   1. --max-items is applied by the CLI *after* the response is fetched, and
+#      it injects a NextToken into the output. Under --output text that
+#      renders as the literal "None" on a second line, which then travels
+#      with the ARN. --max-results is a server-side parameter: the response
+#      comes back already limited, with no injected key.
+#   2. A projection that resolves to null renders as "None" under
+#      --output text.
+#
+# Either way the result is:
 #
 #   ExecutionDoesNotExist: Execution Does Not Exist: 'arn:...:id
 #   None'
 #
 # which looks like a missing execution when the request never reached the
-# service. Query a single field, trim, and bracket-test the result.
+# service. trim_cli therefore keeps only the first non-empty line and coerces
+# a bare "None" to empty. It deliberately does NOT delete whitespace: doing so
+# collapses "arn\nNone" to "arnNone", which still starts with arn:aws:states:
+# and so passes the prefix check while being an invalid ARN -- the exact
+# failure the helper exists to prevent.
 
 set -euo pipefail
 
-# Strip all whitespace and coerce the literal "None" to the empty string.
+# First non-empty line only, and the literal "None" becomes empty.
 #
-# ARNs, cluster identifiers and bucket names never contain whitespace, so
-# deleting it cannot corrupt a valid value; and "None" is CLI-v2's rendering
-# of a null projection, never a real identifier.
+# awk's NF test skips blank lines, so an ARN captured with a trailing blank
+# line or a trailing null line resolves to the ARN alone. A bare "None" (a
+# null projection with nothing else) resolves to empty.
 trim_cli() {
   local v
-  v=$(printf '%s' "${1:-}" | tr -d '[:space:]')
+  v=$(printf '%s\n' "${1:-}" | awk 'NF { print; exit }')
   if [[ "$v" == "None" ]]; then
     v=""
   fi
@@ -73,10 +89,10 @@ fi
 command -v jq >/dev/null 2>&1 || { echo "jq is required" >&2; exit 1; }
 command -v aws >/dev/null 2>&1 || { echo "the AWS CLI is required" >&2; exit 1; }
 
-# Captured rather than interpolated inline: the previous revision split this
+# Captured rather than interpolated inline: an earlier revision split this
 # printf across two lines with a trailing backslash, which is precisely the
-# construct the PORTABILITY note above forbids -- and which broke an earlier
-# run of this script.
+# construct the PORTABILITY note above forbids -- and which broke a run of
+# this script.
 AWS_VERSION=$(aws --version 2>&1 || true)
 case "$AWS_VERSION" in
   aws-cli/2*)
@@ -208,10 +224,11 @@ echo "== 2. Row shape =="
 # though field_mapping names only id/vector/chunk/metadata. Counting it gives
 # the number of distinct documents.
 #
-# The earlier version of this check counted metadata->>'x-amz-bedrock-kb-source-uri',
-# a key the backend never writes, so count(DISTINCT ...) ignored every NULL row
-# and reported 0 documents on a fully indexed corpus. The correct key, when
-# reading metadata at all, is "sourceUrl".
+# An earlier version of this check counted
+# metadata->>'x-amz-bedrock-kb-source-uri', a key the backend never writes, so
+# count(DISTINCT ...) ignored every NULL row and reported 0 documents on a
+# fully indexed corpus. The correct key, when reading metadata at all, is
+# "sourceUrl".
 sql "SELECT count(*) AS chunks,
             count(DISTINCT document_name) AS docs,
             min(vector_dims(vector)) AS min_dim,
@@ -375,7 +392,7 @@ elif [[ "$SM_ARN" != arn:aws:states:* ]]; then
   echo "test below shows the raw value:"
   printf '  <%s>\n' "$SM_ARN"
 else
-  EXECUTIONS_JSON=$(aws stepfunctions list-executions --region "$REGION" --state-machine-arn "$SM_ARN" --max-items 5 --query 'executions[].[name,status,startDate,stopDate]' --output json 2>/dev/null || true)
+  EXECUTIONS_JSON=$(aws stepfunctions list-executions --region "$REGION" --state-machine-arn "$SM_ARN" --max-results 5 --query 'executions[].[name,status,startDate,stopDate]' --output json 2>/dev/null || true)
 
   if [[ -z "$EXECUTIONS_JSON" || "$EXECUTIONS_JSON" == "[]" ]]; then
     echo "No executions yet for $SM_ARN"
@@ -385,9 +402,14 @@ else
       | column -t -s $'\t'
   fi
 
-  # One field only: projecting a second field is how a capture ends up as
-  # "<arn>\nNone", which is rejected as a single malformed name.
-  NEWEST_ARN=$(aws stepfunctions list-executions --region "$REGION" --state-machine-arn "$SM_ARN" --max-items 1 --query 'executions[0].executionArn' --output text 2>/dev/null || true)
+  # --max-results, not --max-items: a server-side limit comes back already
+  # limited, whereas --max-items is applied client-side and injects a
+  # NextToken into the output, which renders as the literal "None" under
+  # --output text and travels with the ARN.
+  #
+  # One field only: projecting a second field is the other way a capture ends
+  # up as "<arn>\nNone", which is rejected as a single malformed name.
+  NEWEST_ARN=$(aws stepfunctions list-executions --region "$REGION" --state-machine-arn "$SM_ARN" --max-results 1 --query 'executions[0].executionArn' --output text 2>/dev/null || true)
   NEWEST_ARN=$(trim_cli "$NEWEST_ARN")
 
   if [[ -z "$NEWEST_ARN" ]]; then
@@ -445,10 +467,49 @@ echo "== 7. Evaluate Lambda inputs =="
 # missing NAT egress still produces a report and a SUCCEEDED execution. A
 # FAILED execution therefore means the failure is OUTSIDE the per-item try --
 # the lambda:invoke call itself, load_golden_dataset(), s3.put_object(), or a
-# crash at import. These two checks cover the first two of those.
-aws lambda get-function-configuration --region "$REGION" --function-name "$EVAL_FUNCTION_NAME" --query '{env:Environment.Variables,timeout:Timeout,codeSha:CodeSha256,lastModified:LastModified}' --output json 2>/dev/null || {
+# crash at import. Everything below checks those in order.
+CONFIG_JSON=$(aws lambda get-function-configuration --region "$REGION" --function-name "$EVAL_FUNCTION_NAME" --query '{env:Environment.Variables,timeout:Timeout,codeSha:CodeSha256,lastModified:LastModified}' --output json 2>/dev/null || true)
+
+if [[ -z "$CONFIG_JSON" ]]; then
   echo "Cannot read $EVAL_FUNCTION_NAME in $REGION; set EVAL_FUNCTION_NAME."
-}
+else
+  printf '%s\n' "$CONFIG_JSON" | jq .
+
+  # The dataset URI the Lambda will actually use. Kept separate from the
+  # script's own GOLDEN_DATASET_URI because the two are easy to disagree
+  # about: the deployment value lives in tfvars, the script value on the
+  # command line, and only the deployment value is read by the handler
+  # unless the execution payload overrides it.
+  LAMBDA_GOLDEN=$(printf '%s' "$CONFIG_JSON" | jq -r '.env.GOLDEN_DATASET_URI // empty')
+
+  echo
+  echo "lambda golden dataset: ${LAMBDA_GOLDEN:-<unset>}"
+
+  if [[ -z "$LAMBDA_GOLDEN" ]]; then
+    echo "The handler raises ValueError(\"golden_dataset_uri is required\") in"
+    echo "that case, which fails the invocation and the execution."
+  elif [[ "$LAMBDA_GOLDEN" == */ ]]; then
+    # A trailing slash means a PREFIX. load_golden_dataset passes the key
+    # straight to s3.get_object, which needs an object key, so this raises
+    # NoSuchKey -- outside the per-item try, so the whole invocation fails and
+    # RunEvaluation is caught into EvaluationFailed. The execution then stops
+    # within a second of the polling wait, which is the signature to look for.
+    echo "PROBLEM: this ends with '/', so it is a prefix, not an object key."
+    echo "load_golden_dataset() calls s3.get_object with this key, which raises"
+    echo "NoSuchKey -- outside the per-item try -- so the invocation fails and"
+    echo "the execution ends EvaluationFailed about 30 s after starting (the"
+    echo "polling wait) with no evaluation written."
+    echo "Set var.golden_dataset_s3_uri to the full object URI, which also"
+    echo "re-scopes the Lambda's s3:GetObject grant to that object:"
+    echo "  s3://<bucket>/<prefix>/aws_rag_golden_dataset.jsonl"
+  elif [[ -n "$GOLDEN_DATASET_URI" && "$LAMBDA_GOLDEN" != "$GOLDEN_DATASET_URI" ]]; then
+    echo "script golden dataset: $GOLDEN_DATASET_URI"
+    echo "The two differ. The handler reads the deployment value above unless"
+    echo "the execution payload carries golden_dataset_uri, which the ASL does"
+    echo "supply -- from the same variable. Treat a difference as a sign the"
+    echo "tfvars value and this script disagree about the corpus."
+  fi
+fi
 
 if [[ -n "$GOLDEN_DATASET_URI" ]]; then
   GOLDEN_BUCKET_PART="${GOLDEN_DATASET_URI#s3://}"
