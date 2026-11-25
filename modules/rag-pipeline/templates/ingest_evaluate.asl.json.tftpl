@@ -54,7 +54,7 @@
 
     "InitAdoptCount": {
       "Type": "Pass",
-      "Comment": "Entry point for the adoption path, reached only when startIngestionJob returns ConflictException. Seeds the bounded retry budget used by CheckAdoptableJob. A bound is required rather than a bare loop: if listIngestionJobs never shows an IN_PROGRESS job -- because the API ignored the filter, or because the conflicting job stayed in STARTING through a slow Aurora wake-up -- an unbounded loop would silently keep the execution RUNNING until Step Functions' one-year limit, which is the same failure mode the polling cap was added to prevent.",
+      "Comment": "Entry point for the adoption path, reached only when startIngestionJob returns ConflictException. Seeds the bounded retry budget used by CheckAdoptableJob. A bound is required rather than a bare loop: if the discovery function keeps reporting no running job -- because the conflicting job genuinely finished between our start attempt and the lookup -- an unbounded loop would silently keep the execution RUNNING until Step Functions' one-year limit, which is the same failure mode the polling cap was added to prevent.",
       "Result": {
         "count": 0
       },
@@ -64,26 +64,21 @@
 
     "FindRunningIngestionJob": {
       "Type": "Task",
-      "Resource": "arn:aws:states:::aws-sdk:bedrockagent:listIngestionJobs",
-      "Comment": "Finds the job this execution collided with, so it can be polled rather than raced. Filtering server-side to STATUS = IN_PROGRESS is what makes IngestionJobSummaries[0] unambiguous: Bedrock permits one concurrent job per data source, so at most one summary can match, and the usual fragility of picking [0] out of a list whose ordering is not controllable disappears. MaxResults 10 rather than 1 so a filter that is silently ignored still returns enough summaries for CheckAdoptableJob to diagnose, which is why NoRunningJobFound folds the raw response into its cause. DELIBERATELY NO SortBy: the API's sortBy is a structure { attribute, order }, not a scalar, and a bare SortBy of \"STARTED_AT\" is a marshalling error that fails the task into IngestionFailed -- a failure that looks like a Catch routing problem rather than a parameter-shape problem. Because the IN_PROGRESS filter already makes the first element unambiguous, ordering buys nothing, so it is omitted rather than risked. The Filters and MaxResults shapes below were confirmed against the live API with the CLI before this revision, since a serialisation rejection here also routes to IngestionFailed.",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Comment": "Delegates the lookup to a small function rather than calling listIngestionJobs directly. Two properties of that API make a direct call unsafe here, both observed on a live data source: the returned summaries are NOT in chronological order, so IngestionJobSummaries[0] is not the newest job; and a filtered call with MaxResults 5 returned an empty summary list together with a nextToken, so a match can live beyond the first page. Relying on Filters + MaxResults + [0] was therefore a silent-failure design -- it would report 'no running job' while one held the lock, and the execution would park on NoRunningJobFound. The function paginates the full list and selects client-side, and it also accepts STARTING, which a Filters-based STATUS = IN_PROGRESS test cannot see even though STARTING holds the concurrency lock. The result arrives wrapped as { Payload: { job_id, status, scanned } } because this is the lambda:invoke integration, which is why every path below reads $.running.Payload rather than $.running.",
       "Parameters": {
-        "KnowledgeBaseId": ${knowledge_base_id},
-        "DataSourceId": ${data_source_id},
-        "MaxResults": 10,
-        "Filters": [
-          {
-            "Attribute": "STATUS",
-            "Operator": "EQ",
-            "Values": ["IN_PROGRESS"]
-          }
-        ]
+        "FunctionName": ${discover_job_lambda_arn},
+        "Payload": {}
       },
       "ResultPath": "$.running",
       "Retry": [
         {
+          "Comment": "Transient Lambda control-plane errors only. A ThrottlingException from Bedrock inside the function is not retried here -- the function itself paginates and is cheap to re-invoke, and an IAM or configuration error should fail loudly rather than burn the budget.",
           "ErrorEquals": [
-            "BedrockAgent.ThrottlingException",
-            "States.TaskFailed"
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
           ],
           "IntervalSeconds": 5,
           "MaxAttempts": 3,
@@ -102,11 +97,11 @@
 
     "CheckAdoptableJob": {
       "Type": "Choice",
-      "Comment": "Two checks, in this order so a running job is adopted on the very first pass without ever consulting the budget. Only IN_PROGRESS is tested, not STARTING: the filter above cannot return a STARTING job, and the STARTING window on a cold Aurora cluster is covered by waiting and re-listing rather than by a second rule. A reference path that does not exist -- an empty IngestionJobSummaries array -- causes a rule not to match rather than an error, so the empty case falls through to the budget check and then to the wait. This is why no separate array-length test is needed, and why this Choice cannot raise States.Runtime.",
+      "Comment": "Two checks, in this order so a running job is adopted on the very first pass without ever consulting the budget. IsNull false is the positive test for 'the function returned a job'; a bare null job_id, or a result object with no job_id at all, both fail this rule without raising anything -- a reference path that does not exist causes a Choice rule not to match rather than an error, which is why no defensive has-key test is needed. The budget check follows, and the Default waits.",
       "Choices": [
         {
-          "Variable": "$.running.IngestionJobSummaries[0].Status",
-          "StringEquals": "IN_PROGRESS",
+          "Variable": "$.running.Payload.job_id",
+          "IsNull": false,
           "Next": "AdoptRunningJob"
         },
         {
@@ -120,14 +115,14 @@
 
     "WaitForAdoptableJob": {
       "Type": "Wait",
-      "Comment": "15 s x 20 attempts gives the adoption path roughly five minutes -- comfortably more than a STARTING job needs to appear under an IN_PROGRESS filter, and short enough that a genuinely misconfigured call fails while someone is still watching. This is deliberately not the polling interval: it is bounded budget, not a status poll.",
+      "Comment": "15 s x 20 attempts gives the adoption path roughly five minutes. Shorter than before the discovery function existed, because STARTING is now accepted: the window this has to bridge is only the gap between our ConflictException and the conflicting job becoming visible, not a full Aurora cold start. It remains bounded rather than a bare loop, for the same reason as the polling cap.",
       "Seconds": 15,
       "Next": "IncrementAdoptCount"
     },
 
     "IncrementAdoptCount": {
       "Type": "Pass",
-      "Comment": "Same States.MathAdd pattern as IncrementPollCount: a Pass state's Result is static, so the growing counter has to come from the intrinsic. ResultPath writes only $.adopt, leaving $.running to be replaced wholesale on the next list call.",
+      "Comment": "Same States.MathAdd pattern as IncrementPollCount: a Pass state's Result is static, so the growing counter has to come from the intrinsic. ResultPath writes only $.adopt, leaving the previous $.running to be replaced wholesale by the next function invocation.",
       "Parameters": {
         "count.$": "States.MathAdd($.adopt.count, 1)"
       },
@@ -139,8 +134,8 @@
       "Type": "Pass",
       "Comment": "Produces the same $.job shape NormalizeStart produces, so every state from GetIngestionJob onward is unaware of which path was taken. status is included even though it is immediately superseded by NormalizeStatus, so that a GetIngestionJob failure leaves a $.job whose contents are self-explanatory in the execution history. The immediate Next is InitPollCount rather than a poll: the adopted job is running and the first wait is going to be needed anyway.",
       "Parameters": {
-        "job_id.$": "$.running.IngestionJobSummaries[0].IngestionJobId",
-        "status.$": "$.running.IngestionJobSummaries[0].Status"
+        "job_id.$": "$.running.Payload.job_id",
+        "status.$": "$.running.Payload.status"
       },
       "ResultPath": "$.job",
       "Next": "InitPollCount"
@@ -290,7 +285,7 @@
       "Type": "Fail",
       "ErrorPath": "$.error.Error",
       "CausePath": "States.JsonToString($.error)",
-      "Comment": "Reached only from a Catch, so $.error is always present and both paths resolve. ErrorPath keeps the underlying error name (BedrockAgent.ConflictException, States.TaskFailed, ...) instead of collapsing it to a fixed string, and CausePath carries the full error object. States.JsonToString($.error) rather than a nested Cause field because Cause is optional: States.Timeout and Lambda.Unknown arrive without one, and an unresolvable reference path inside a Fail state produces a second-order States.Runtime error that hides the real failure. Note that ConflictException no longer reaches this state from StartIngestionJob -- it is routed to the adoption path above -- but it can still arrive here from FindRunningIngestionJob if the list call itself fails, and a serialisation rejection of any parameter in that call would arrive here too. That is why the Filters and MaxResults shapes were verified against the live API with the CLI before this revision was proposed."
+      "Comment": "Reached only from a Catch, so $.error is always present and both paths resolve. ErrorPath keeps the underlying error name (BedrockAgent.ConflictException, States.TaskFailed, ...) instead of collapsing it to a fixed string, and CausePath carries the full error object. States.JsonToString($.error) rather than a nested Cause field because Cause is optional: States.Timeout and Lambda.Unknown arrive without one, and an unresolvable reference path inside a Fail state produces a second-order States.Runtime error that hides the real failure. ConflictException no longer reaches this state from StartIngestionJob -- it is routed to the adoption path -- but it can still arrive from FindRunningIngestionJob if the discovery function itself is misconfigured, which is now the most likely cause of an adoption-path failure: a Lambda invocation error here means IAM or the function's environment, not the job lookup."
     },
 
     "IngestionJobUnsuccessful": {
@@ -309,8 +304,8 @@
     "NoRunningJobFound": {
       "Type": "Fail",
       "Error": "ConflictUnresolved",
-      "CausePath": "States.Format('startIngestionJob returned ConflictException, but a filtered listIngestionJobs found no IN_PROGRESS job after {} polls at 15 s. Raw last response: {}', $.adopt.count, States.JsonToString($.running))",
-      "Comment": "Reached when the adoption path exhausts its budget. Two situations produce this and the folded-in raw response distinguishes them. First, the conflicting job is still STARTING -- startIngestionJob takes the concurrency lock before the job reaches IN_PROGRESS, and a cold Aurora Serverless v2 cluster can sit in STARTING past the five-minute budget; the response will show an empty IngestionJobSummaries. Second, the Filters parameter was rejected or ignored -- in which case the response shows summaries of whatever status, including COMPLETE ones from earlier runs, which is why MaxResults is 10 and not 1. Retrying the execution is correct in the first case and futile in the second, so the response is the thing to read before acting. States.JsonToString($.running) is safe because $.running was written by ResultPath before this state; folding it in costs nothing and removes a round trip to the execution history."
+      "CausePath": "States.Format('startIngestionJob returned ConflictException, but the discovery function found no STARTING or IN_PROGRESS job after {} lookups, having scanned {} summaries on the last call. Raw last result: {}', $.adopt.count, $.running.Payload.scanned, States.JsonToString($.running.Payload))",
+      "Comment": "Reached when the adoption path exhausts its budget. The scanned count in the cause is the diagnostic that matters, and it separates the two ways this happens. scanned = 0 means the function saw no job summaries at all -- an IAM or data-source mismatch, since a data source with any history cannot be empty. scanned > 0 with no running job means the function read the full list and every job was terminal, so the conflicting job genuinely finished between our start attempt and the lookup; the correct response is to retry the execution, which will start its own ingest. A large scanned count with a very long adoption time points instead at the job being stuck in a status the function does not classify as running, which would mean the RUNNING_STATUSES tuple needs widening. States.JsonToString($.running.Payload) is the function's own return value, so it is already a flat object rather than the invoke wrapper."
     },
 
     "EvaluationFailed": {

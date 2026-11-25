@@ -473,6 +473,175 @@ resource "aws_iam_role_policy" "lambda_start" {
   })
 }
 
+############################################################################
+# Discovery Lambda
+############################################################################
+# Finds the ingestion job that currently holds the data source's concurrency
+# lock, so a colliding execution can adopt it instead of failing.
+#
+# Why a Lambda instead of the listIngestionJobs SDK integration the state
+# machine used previously, observed on the live data source:
+#
+#   1. The returned summaries are NOT in chronological order, so
+#      IngestionJobSummaries[0] is not "the newest job". Selecting [0] was
+#      reading an arbitrary job.
+#   2. A call with Filters STATUS = IN_PROGRESS and MaxResults 5 returned an
+#      empty summary list together with a nextToken, so matches can live
+#      beyond the first page. Relying on MaxResults 10 to contain the running
+#      job was a silent-failure design: the state machine would conclude "no
+#      running job" while one held the lock, park on WaitForAdoptableJob, and
+#      end in NoRunningJobFound.
+#   3. A Filters-based test cannot see a STARTING job, and STARTING holds the
+#      concurrency lock just as IN_PROGRESS does.
+#
+# Step Functions has no array-scan primitive, so paginating and selecting
+# client-side needs a function. A useful side effect: this is the only part of
+# the adoption path that can be exercised without provoking a collision --
+# invoke it by hand during any real ingest to confirm it finds the job.
+data "archive_file" "discover_job" {
+  type        = "zip"
+  output_path = "${path.module}/discover_job.zip"
+
+  source {
+    content  = <<EOF
+import os
+import boto3
+
+agent = boto3.client("bedrock-agent")
+
+KNOWLEDGE_BASE_ID = os.environ["KNOWLEDGE_BASE_ID"]
+DATA_SOURCE_ID    = os.environ["DATA_SOURCE_ID"]
+
+# Statuses that hold the data source's concurrency lock.
+#
+# STARTING must be included. startIngestionJob takes the lock before the job
+# reaches IN_PROGRESS, so a colliding execution can see a job that is STARTING
+# and nothing else -- especially on a cold Aurora Serverless v2 cluster, where
+# that window is measured in tens of seconds. Testing only for IN_PROGRESS
+# leaves the adoption path polling a data source that looks idle while its
+# lock is held by a job the filter cannot see.
+RUNNING_STATUSES = ("STARTING", "IN_PROGRESS")
+
+def handler(event, context):
+    # Paginate the FULL job list and select client-side. See the module
+    # comment above data.archive_file.discover_job for why the API's own
+    # Filters / MaxResults / ordering cannot be relied on here.
+    paginator = agent.get_paginator("list_ingestion_jobs")
+
+    newest_running = None
+    scanned = 0
+    pages = 0
+
+    for page in paginator.paginate(
+        knowledgeBaseId=KNOWLEDGE_BASE_ID,
+        dataSourceId=DATA_SOURCE_ID,
+    ):
+        pages += 1
+        for summary in page.get("ingestionJobSummaries", []):
+            scanned += 1
+            if summary.get("status") not in RUNNING_STATUSES:
+                continue
+            # The API should permit at most one running job per data source.
+            # Keeping the newest by startedAt means that if that invariant is
+            # ever violated, the decision degrades to "adopt the newest"
+            # rather than "adopt whichever happened to sort first".
+            if newest_running is None or summary["startedAt"] > newest_running["startedAt"]:
+                newest_running = summary
+
+    if newest_running is None:
+        print(f"No STARTING or IN_PROGRESS job among {scanned} summary(ies) over {pages} page(s)")
+        return {"job_id": None, "status": None, "scanned": scanned, "pages": pages}
+
+    print(f"Adoptable job {newest_running['ingestionJobId']} "
+          f"status={newest_running['status']} "
+          f"among {scanned} summary(ies) over {pages} page(s)")
+
+    return {
+        "job_id": newest_running["ingestionJobId"],
+        "status": newest_running["status"],
+        "scanned": scanned,
+        "pages": pages,
+    }
+EOF
+    filename = "handler.py"
+  }
+}
+
+resource "aws_iam_role" "discover_job" {
+  name = "${var.name_prefix}-discover-job-lambda"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "lambda.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+
+  tags = var.tags
+}
+
+resource "aws_iam_role_policy" "discover_job" {
+  name = "discover-job"
+  role = aws_iam_role.discover_job.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "ListIngestionJobs"
+        Effect = "Allow"
+        Action = ["bedrock:ListIngestionJobs"]
+        # Both ARNs, matching the state machine's own grant: some accounts
+        # authorise the data-source path, some only the knowledge-base ARN.
+        Resource = [
+          "arn:aws:bedrock:${var.aws_region}:${data.aws_caller_identity.current.account_id}:knowledge-base/${var.knowledge_base_id}",
+          "arn:aws:bedrock:${var.aws_region}:${data.aws_caller_identity.current.account_id}:knowledge-base/${var.knowledge_base_id}/data-source/${var.data_source_id}",
+        ]
+      },
+      {
+        Sid    = "Logs"
+        Effect = "Allow"
+        Action = [
+          "logs:CreateLogGroup",
+          "logs:CreateLogStream",
+          "logs:PutLogEvents"
+        ]
+        Resource = "arn:aws:logs:${var.aws_region}:${data.aws_caller_identity.current.account_id}:log-group:/aws/lambda/${var.name_prefix}-discover-job*"
+      }
+    ]
+  })
+}
+
+resource "aws_lambda_function" "discover_job" {
+  function_name = "${var.name_prefix}-discover-job"
+  role          = aws_iam_role.discover_job.arn
+  handler       = "handler.handler"
+  runtime       = "python3.14"
+
+  # Generous relative to the work: a handful of paginated API calls over a
+  # list that is one entry per execution. Anything near the timeout means the
+  # job count has grown unexpectedly large, which is worth seeing rather than
+  # silently truncating.
+  timeout     = 30
+  memory_size = 128
+
+  filename         = data.archive_file.discover_job.output_path
+  source_code_hash = data.archive_file.discover_job.output_base64sha256
+
+  environment {
+    variables = {
+      KNOWLEDGE_BASE_ID = var.knowledge_base_id
+      DATA_SOURCE_ID    = var.data_source_id
+    }
+  }
+
+  depends_on = [aws_iam_role_policy.discover_job]
+
+  tags = var.tags
+}
+
 # -------------------------------------------------
 # IAM role for the state machine
 # -------------------------------------------------
@@ -517,13 +686,22 @@ resource "aws_iam_role_policy" "sfn" {
       },
 
       # -------------------------------------------------
-      # Invoke the evaluation Lambda only
+      # Invoke the two Lambdas this pipeline owns.
+      #
+      # Scoped to exactly those ARNs rather than a wildcard: the state machine
+      # invokes the evaluation Lambda directly and the discovery Lambda on the
+      # adoption path, and nothing else. Listing both here means a future
+      # third integration fails at plan review rather than silently inheriting
+      # permission.
       # -------------------------------------------------
       {
-        Sid      = "InvokeEvaluationLambda"
-        Effect   = "Allow"
-        Action   = ["lambda:InvokeFunction"]
-        Resource = aws_lambda_function.evaluate.arn
+        Sid    = "InvokePipelineLambdas"
+        Effect = "Allow"
+        Action = ["lambda:InvokeFunction"]
+        Resource = [
+          aws_lambda_function.evaluate.arn,
+          aws_lambda_function.discover_job.arn,
+        ]
       },
 
       # -------------------------------------------------
@@ -552,10 +730,11 @@ resource "aws_iam_role_policy" "sfn" {
 # State machine
 # -------------------------------------------------
 # The ASL is a template: knowledge base / data source IDs, the evaluation
-# Lambda ARN and the golden dataset URI are injected at plan time rather than
-# expected in the execution input. Without this, every execution started from
-# SQS would arrive with only { trigger, object_keys, count } and the first
-# state would fail on a missing $.knowledge_base_id.
+# Lambda ARN, the discovery Lambda ARN and the golden dataset URI are injected
+# at plan time rather than expected in the execution input. Without this, every
+# execution started from SQS would arrive with only
+# { trigger, object_keys, count } and the first state would fail on a missing
+# $.knowledge_base_id.
 #
 # The template file ends in .tftpl rather than .json so JSON linters do not
 # try to parse the un-rendered ${...} interpolation sites as JSON literals.
@@ -567,11 +746,12 @@ resource "aws_sfn_state_machine" "ingest_evaluate" {
   definition = templatefile("${path.module}/templates/ingest_evaluate.asl.json.tftpl", {
     # jsonencode emits a valid JSON string literal (quoted and escaped), so a
     # value containing a quote or backslash cannot break the definition.
-    knowledge_base_id     = jsonencode(var.knowledge_base_id)
-    data_source_id        = jsonencode(var.data_source_id)
-    evaluation_lambda_arn = jsonencode(aws_lambda_function.evaluate.arn)
-    golden_dataset_uri    = jsonencode(var.golden_dataset_s3_uri)
-    results_prefix        = jsonencode(var.results_prefix)
+    knowledge_base_id      = jsonencode(var.knowledge_base_id)
+    data_source_id         = jsonencode(var.data_source_id)
+    evaluation_lambda_arn  = jsonencode(aws_lambda_function.evaluate.arn)
+    discover_job_lambda_arn = jsonencode(aws_lambda_function.discover_job.arn)
+    golden_dataset_uri     = jsonencode(var.golden_dataset_s3_uri)
+    results_prefix         = jsonencode(var.results_prefix)
   })
 
   logging_configuration {
