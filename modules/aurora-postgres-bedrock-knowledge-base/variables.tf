@@ -148,6 +148,38 @@ variable "create_data_source" {
   default     = false
 }
 
+variable "data_source_inclusion_prefixes" {
+  type        = list(string)
+  default     = []
+  description = <<-EOT
+    S3 key prefixes the data source syncs. Empty means the whole bucket, which
+    is the previous behaviour.
+
+    Set this to the corpus prefix (e.g. ["documents/"]) when the bucket holds
+    anything that must not be embedded. inclusion_prefixes is an ALLOW-list
+    with no deny form, so exclusion is expressed by narrowing the scope rather
+    than by naming what to skip.
+
+    The case this exists for: an evaluation dataset stored in the same bucket
+    as the corpus. If it falls inside the synced scope, its reference answers
+    are embedded, become retrievable, and the evaluation starts scoring the
+    pipeline against its own corpus -- plausible-looking numbers measuring
+    nothing. modules/rag-pipeline fails the plan for that combination when it
+    can detect it; this variable is what makes the safe layout possible.
+
+    Keep this in step with the EventBridge trigger prefix (both derive from
+    the root's ingestion_prefix) so uploads and embedded scope agree.
+  EOT
+
+  validation {
+    # Empty is valid (whole bucket). Non-empty entries must end with "/" --
+    # a bare "documents" also matches "documents-archive/", which is the class
+    # of silent over-inclusion this variable exists to prevent.
+    condition     = alltrue([for p in var.data_source_inclusion_prefixes : endswith(p, "/")])
+    error_message = "Each entry in data_source_inclusion_prefixes must end with \"/\" (e.g. \"documents/\"). A bare \"documents\" would also match \"documents-archive/\"."
+  }
+}
+
 variable "tags" {
   type        = map(string)
   description = "Common tags applied to every resource in this module"

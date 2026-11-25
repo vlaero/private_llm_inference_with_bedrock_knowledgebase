@@ -18,6 +18,50 @@ locals {
   golden_dataset_key    = replace(var.golden_dataset_s3_uri, "s3://${local.golden_dataset_bucket}/", "")
   golden_dataset_arn    = "arn:aws:s3:::${local.golden_dataset_bucket}/${local.golden_dataset_key}"
 
+  ##########################################################################
+  # Golden-dataset separation guard
+  ##########################################################################
+  # The evaluation dataset must not be reachable by the knowledge base. If it
+  # were, the reference answers would be embedded into the vector store and
+  # become retrievable, so the evaluation would be scoring the pipeline
+  # against its own corpus: a self-fulfilling benchmark. Every number in the
+  # report would still look plausible, which is what makes it dangerous.
+  #
+  # This guard only applies when the golden dataset lives in the ingestion
+  # bucket. A dataset in a separate bucket is unreachable by construction and
+  # needs no prefix discipline.
+  #
+  # An empty ingestion_prefix means "the whole bucket", which necessarily
+  # includes the golden object -- so it is flagged too, not treated as
+  # "unset".
+  golden_in_ingestion_bucket = local.golden_dataset_bucket == var.ingestion_bucket_name
+
+  golden_inside_ingestion_prefix = (
+    local.golden_in_ingestion_bucket
+    && (
+      var.ingestion_prefix == ""
+      || startswith(local.golden_dataset_key, var.ingestion_prefix)
+    )
+  )
+
+  # EventBridge key filter list, built rather than hard-coded.
+  #
+  # An empty ingestion_key_suffixes yields a prefix-only filter, which matches
+  # every object under the prefix regardless of extension. That is the desired
+  # default now that the corpus is not PDF-only: the suffix list exists only to
+  # narrow triggering for callers that need it, not as a security control.
+  #
+  # IMPORTANT: this filter decides WHEN a job starts, not WHAT it ingests.
+  # StartIngestionJob always re-syncs the whole data source, so an object that
+  # does not match this filter is still ingested -- it just waits for the next
+  # matching upload. The data source's inclusion_prefixes (set in the knowledge
+  # base module, derived from the same ingestion_prefix variable) is the
+  # control that actually bounds scope.
+  ingestion_key_filters = concat(
+    [{ prefix = var.ingestion_prefix }],
+    [for suffix in var.ingestion_key_suffixes : { suffix = suffix }],
+  )
+
   # Cross-region inference profile IDs carry a geographic prefix -- see
   # https://docs.aws.amazon.com/bedrock/latest/userguide/cross-region-inference.html.
   # They are not foundation-model IDs: the ARN shape differs (inference-profile
@@ -59,6 +103,30 @@ locals {
     ? "arn:aws:bedrock:${var.aws_region}:${data.aws_caller_identity.current.account_id}:inference-profile/${var.evaluation_model_id}"
     : "arn:aws:bedrock:${var.aws_region}::foundation-model/${var.evaluation_model_id}"
   )
+}
+
+############################################################################
+# Validation resources
+############################################################################
+
+# Fails the plan rather than silently producing polluted evaluation numbers.
+#
+# Plan-time, not runtime: by the time the pipeline runs, the answers are
+# already in the vector store and the only remedy is to delete and re-ingest
+# the corpus. An error here names both paths and costs nothing.
+resource "terraform_data" "validate_golden_dataset_separation" {
+  input = {
+    golden_uri       = var.golden_dataset_s3_uri
+    ingestion_bucket = var.ingestion_bucket_name
+    ingestion_prefix = var.ingestion_prefix
+  }
+
+  lifecycle {
+    precondition {
+      condition     = !local.golden_inside_ingestion_prefix
+      error_message = "The golden dataset '${var.golden_dataset_s3_uri}' is inside the ingestion scope 's3://${var.ingestion_bucket_name}/${var.ingestion_prefix}'. Its reference answers would be embedded into the knowledge base and become retrievable, so the evaluation would score the pipeline against its own corpus. Move the dataset to a prefix outside the ingestion scope (e.g. s3://${var.ingestion_bucket_name}/golden/...) and keep the corpus under a dedicated prefix (e.g. documents/), or keep the dataset in a separate bucket."
+    }
+  }
 }
 
 # Dead-letter queue for messages that repeatedly fail processing.
@@ -105,6 +173,92 @@ resource "aws_sqs_queue" "ingestion_events" {
   }
 }
 
+############################################################################
+# Alarms
+############################################################################
+# Two alarms, one per half of the pipeline.
+#
+# Nothing here creates an SNS topic. Topic creation plus a confirmed
+# subscription is not something a module should do on the operator's behalf,
+# and an alarm with no actions is still useful: it enters ALARM state and is
+# visible in describe-alarms and the console, which is how the three SQLState
+# 42703 failures would have been noticed without a manual investigation.
+#
+# If alarm_sns_topic_arns is populated, the topic's resource policy must allow
+# cloudwatch.amazonaws.com to sns:Publish.
+
+# Any failed execution. This covers more than it appears to:
+#   - RunEvaluation rejected by IAM or concurrency        -> execution FAILED
+#   - load_golden_dataset() raising (bad key, denied)     -> execution FAILED
+#   - IngestionJobUnsuccessful (job status FAILED/STOPPED)-> Fail state
+#   - IngestionTimedOut (polling budget exhausted)        -> Fail state
+#   - States.Runtime from a bad reference path            -> execution FAILED
+#
+# What it does NOT cover, by design: per-item RetrieveAndGenerate exceptions.
+# The handler catches those and still writes a report, so the execution
+# succeeds. Those surface as aggregate.failed in the report, which is a
+# measurement question rather than an operational one.
+#
+# period 300 with Sum >= 1 means a single failure in any five-minute window
+# fires. There is no meaningful "rate" for a pipeline that runs a few times a
+# day.
+resource "aws_cloudwatch_metric_alarm" "sfn_executions_failed" {
+  alarm_name        = "${var.name_prefix}-ingest-evaluate-failed"
+  alarm_description = "Ingest+evaluate pipeline execution failed. Check the execution history for the failing state and its cause; see modules/rag-pipeline/templates/ingest_evaluate.asl.json.tftpl for what each Fail state reports."
+
+  namespace   = "AWS/States"
+  metric_name = "ExecutionsFailed"
+
+  dimensions = {
+    StateMachineArn = aws_sfn_state_machine.ingest_evaluate.arn
+  }
+
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+
+  # Without this a pipeline that has not run for a week sits in
+  # INSUFFICIENT_DATA instead of OK, which trains people to ignore the alarm.
+  treat_missing_data = "notBreaching"
+
+  alarm_actions = var.alarm_sns_topic_arns
+  ok_actions    = var.alarm_sns_topic_arns
+
+  tags = var.tags
+}
+
+# A message reaching the DLQ means the start-pipeline Lambda failed three times
+# on it. That is the one condition no execution record can show, because the
+# execution was never started.
+#
+# Maximum rather than Sum: the metric is a gauge (how many messages are sitting
+# there), not a count of events. Any value >= 1 is a batch that never ran.
+resource "aws_cloudwatch_metric_alarm" "kb_ingestion_dlq_not_empty" {
+  alarm_name        = "${var.name_prefix}-kb-ingestion-dlq-not-empty"
+  alarm_description = "Messages in the KB ingestion dead-letter queue. The start-pipeline Lambda failed three times on a batch, so no Step Functions execution was ever started for those uploads. Inspect with: aws sqs receive-message --queue-url <dlq-url>"
+
+  namespace   = "AWS/SQS"
+  metric_name = "ApproximateNumberOfMessagesVisible"
+
+  dimensions = {
+    QueueName = aws_sqs_queue.ingestion_events_dlq.name
+  }
+
+  statistic           = "Maximum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+
+  alarm_actions = var.alarm_sns_topic_arns
+  ok_actions    = var.alarm_sns_topic_arns
+
+  tags = var.tags
+}
+
 # SQS queue policy.
 #
 # Counted on enable_s3_trigger because it references the EventBridge rule's
@@ -132,11 +286,18 @@ resource "aws_sqs_queue_policy" "allow_eventbridge" {
 }
 
 # EventBridge rule (S3 Object Created, filtered)
+#
+# The rule name still contains "pdf" for continuity with the deployed rule;
+# the filter no longer assumes it. Changing the name would replace a resource
+# that also owns the SQS target, which is not worth it for a cosmetic match.
+#
+# The key filter is local.ingestion_key_filters: prefix only by default, so any
+# new object under ingestion_prefix triggers a job whatever its extension.
 resource "aws_cloudwatch_event_rule" "s3_pdf_created" {
   count = var.enable_s3_trigger ? 1 : 0
 
   name        = "${var.name_prefix}-kb-pdf-created"
-  description = "Trigger on new PDFs in the Knowledge Base ingestion prefix"
+  description = "Trigger on new objects in the Knowledge Base ingestion prefix"
 
   event_pattern = jsonencode({
     source      = ["aws.s3"]
@@ -146,11 +307,7 @@ resource "aws_cloudwatch_event_rule" "s3_pdf_created" {
         name = [var.ingestion_bucket_name]
       }
       object = {
-        key = [{
-          prefix = var.ingestion_prefix
-        }, {
-          suffix = ".pdf"
-        }]
+        key = local.ingestion_key_filters
       }
     }
   })
@@ -598,11 +755,16 @@ resource "aws_lambda_function" "evaluate" {
 
   environment {
     variables = {
-      KNOWLEDGE_BASE_ID    = var.knowledge_base_id
-      EVALUATION_MODEL_ARN = local.evaluation_model_arn
-      GOLDEN_DATASET_URI   = var.golden_dataset_s3_uri
-      RESULTS_BUCKET       = local.results_bucket_name
-      RESULTS_PREFIX       = var.results_prefix
+      KNOWLEDGE_BASE_ID            = var.knowledge_base_id
+      EVALUATION_MODEL_ARN         = local.evaluation_model_arn
+      GOLDEN_DATASET_URI           = var.golden_dataset_s3_uri
+      RESULTS_BUCKET               = local.results_bucket_name
+      RESULTS_PREFIX               = var.results_prefix
+      # Threaded into knowledgeBaseConfiguration.retrievalConfiguration so the
+      # evaluation retrieves the same number of chunks as an ad-hoc probe.
+      # Recorded in each report so a change does not silently move the
+      # avg_token_overlap baseline.
+      EVALUATION_NUMBER_OF_RESULTS = tostring(var.evaluation_number_of_results)
     }
   }
 
@@ -617,6 +779,7 @@ resource "aws_lambda_function" "evaluate" {
   depends_on = [
     aws_iam_role_policy.evaluate,
     aws_iam_role_policy_attachment.evaluate_vpc_access,
+    terraform_data.validate_golden_dataset_separation,
   ]
 }
 

@@ -14,6 +14,21 @@ GOLDEN_DATASET_URI = os.environ.get("GOLDEN_DATASET_URI")  # can also come from 
 RESULTS_BUCKET = os.environ["RESULTS_BUCKET"]
 RESULTS_PREFIX = os.environ.get("RESULTS_PREFIX", "evaluations/")
 
+# How many chunks RetrieveAndGenerate may ground each answer in.
+#
+# Previously the retrievalConfiguration block was commented out, so this ran at
+# Bedrock's default while ad-hoc probes using numberOfResults=5 returned
+# something different. Two consequences of making it explicit:
+#
+#   - citation_count and avg_token_overlap both shift when this changes, so it
+#     is recorded in every report's metadata. Comparing a report at 5 against
+#     one at 10 is not a like-for-like comparison.
+#   - Larger values cost more tokens per question and lengthen the run. At
+#     ~1.75 s per question for 20 questions there is ample headroom under the
+#     900 s timeout, but the timeout is the constraint to watch as the dataset
+#     grows.
+RETRIEVAL_NUMBER_OF_RESULTS = int(os.environ.get("EVALUATION_NUMBER_OF_RESULTS", "5"))
+
 # ---------------------------------------------------------------------------
 # Golden-dataset field aliases
 # ---------------------------------------------------------------------------
@@ -164,12 +179,14 @@ def retrieve_and_generate(question: str, knowledge_base_id: str) -> dict:
             "knowledgeBaseConfiguration": {
                 "knowledgeBaseId": knowledge_base_id,
                 "modelArn": MODEL_ARN,
-                # Optional: retrieval configuration
-                # "retrievalConfiguration": {
-                #     "vectorSearchConfiguration": {
-                #         "numberOfResults": 5
-                #     }
-                # }
+                # Explicit rather than omitted. Omitting it left the evaluation
+                # running at Bedrock's default while ad-hoc probes used a
+                # different value, so the two were not comparable.
+                "retrievalConfiguration": {
+                    "vectorSearchConfiguration": {
+                        "numberOfResults": RETRIEVAL_NUMBER_OF_RESULTS
+                    }
+                },
             },
         },
     )
@@ -351,6 +368,11 @@ def handler(event: dict, context) -> dict:
             "evaluated_at": timestamp,
             "model_arn": MODEL_ARN,
             "golden_item_keys": first_keys,
+            # Retrieval width is part of the measurement conditions. Without
+            # it, comparing two reports cannot distinguish a change in answer
+            # quality from a change in how many chunks were available to
+            # ground the answer.
+            "number_of_results": RETRIEVAL_NUMBER_OF_RESULTS,
         },
         "aggregate": aggregate,
         "results": results,
