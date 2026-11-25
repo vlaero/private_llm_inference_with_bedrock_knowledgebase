@@ -423,6 +423,48 @@ variable "enable_documents_bucket_s3_trigger" {
   default     = true
 }
 
+variable "ingestion_prefix" {
+  description = <<-EOT
+    S3 key prefix holding the corpus.
+
+    One value governs two things, deliberately. The root passes it to:
+
+      1. module.rag_pipeline, where it becomes the EventBridge key filter --
+         WHICH uploads trigger an ingest.
+      2. module.aurora_postgres_bedrock_knowledge_base, where it becomes the
+         data source's inclusion_prefixes -- WHAT gets embedded.
+
+    Deriving both from this single variable is what prevents the two from
+    drifting apart. A mismatch is silent in both directions: an object inside
+    the synced scope but outside the trigger prefix is ingested only when
+    something else triggers a run; an object inside the trigger prefix but
+    outside the synced scope starts a job that finds nothing.
+
+    Empty (the default) means the whole bucket for both, preserving the
+    previous behaviour. That is safe only while the evaluation dataset lives in
+    a different bucket: inclusion_prefixes is an allow-list with no deny form,
+    so an evaluation dataset under the corpus prefix would be embedded and
+    become retrievable, making the evaluation score the pipeline against its
+    own corpus. modules/rag-pipeline fails the plan for that combination.
+
+    Adopting a prefix such as "documents/" is a one-time migration: relocate
+    the existing objects, then re-ingest. The next job reports the old URIs as
+    deleted and the new ones as new -- Bedrock tracks documents by URI, so this
+    is a clean re-embed rather than a duplicate.
+  EOT
+  type        = string
+  default     = ""
+
+  validation {
+    # A bare "documents" also matches "documents-archive/", which is a
+    # different dataset. The trailing separator is what makes the prefix mean
+    # exactly what it says, and it is cheap to enforce here rather than
+    # discover as a stray document in retrieval results.
+    condition     = var.ingestion_prefix == "" || endswith(var.ingestion_prefix, "/")
+    error_message = "ingestion_prefix must be empty or end with \"/\" (e.g. \"documents/\"). A bare \"documents\" would also match \"documents-archive/\"."
+  }
+}
+
 variable "rag_pipeline_batching_window_seconds" {
   type        = number
   default     = 180   # 3 minutes
@@ -436,6 +478,36 @@ variable "rag_pipeline_lambda_batch_size" {
 variable "rag_pipeline_name_prefix" {
   type        = string
   default     = "rag-pipeline"
+}
+
+variable "rag_pipeline_number_of_results" {
+  description = "Chunks RetrieveAndGenerate may ground each answer in during evaluation. Recorded in every report's metadata, because changing it moves the avg_token_overlap and citation_count baselines."
+  type        = number
+  default     = 5
+
+  validation {
+    condition     = var.rag_pipeline_number_of_results >= 1 && var.rag_pipeline_number_of_results <= 25
+    error_message = "rag_pipeline_number_of_results must be between 1 and 25. More chunks cost more tokens per question and lengthen the run against the evaluate Lambda's 900 s timeout."
+  }
+}
+
+variable "rag_pipeline_alarm_sns_topic_arns" {
+  description = <<-EOT
+    SNS topics notified when a pipeline execution fails or the ingestion
+    dead-letter queue is non-empty.
+
+    Empty (the default) still creates both alarms: they enter ALARM state and
+    are visible in describe-alarms and the console, which is how a silently
+    failing ingestion would have been noticed without a manual investigation.
+    Nothing is notified until a topic is supplied.
+
+    Any topic supplied must permit cloudwatch.amazonaws.com to sns:Publish, or
+    the alarm fires and the notification is dropped. This configuration does
+    not create the topic: creating it plus a confirmed subscription is not
+    something a root module should do on the operator's behalf.
+  EOT
+  type        = list(string)
+  default     = []
 }
 
 variable "evaluation_results_bucket_folder" {
@@ -476,7 +548,7 @@ variable "knowledge_base_evaluation_model_id" {
 }
 
 variable "golden_dataset_s3_uri" {
-  description = "S3 URI of the JSONL golden dataset used to evaluate the Knowledge Base (e.g. s3://my-bucket/golden/eval.jsonl). The evaluation Lambda reads this object via s3:GetObject; the IAM policy is scoped to this exact object, so changing the URI changes the granted permissions."
+  description = "S3 URI of the JSONL golden dataset used to evaluate the Knowledge Base (e.g. s3://my-bucket/golden/eval.jsonl). The evaluation Lambda reads this object via s3:GetObject; the IAM policy is scoped to this exact object, so changing the URI changes the granted permissions. Must not fall inside var.ingestion_prefix when both live in the documents bucket: the plan rejects that, because embedded reference answers would make the evaluation score the pipeline against its own corpus."
   type        = string
 }
 

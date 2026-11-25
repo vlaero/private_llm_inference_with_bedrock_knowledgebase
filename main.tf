@@ -246,6 +246,27 @@ module "aurora_postgres_bedrock_knowledge_base" {
   create_data_source     = true
   data_source_bucket_arn = module.documents_bucket.bucket_arn
 
+  # Bounds what the knowledge base syncs, and therefore what can be embedded.
+  #
+  # Derived from the SAME variable that scopes the EventBridge trigger in
+  # module.rag_pipeline below. Keeping the two in step by construction is the
+  # point: a mismatch is silent in both directions — an object inside the
+  # synced scope but outside the trigger prefix is ingested only when
+  # something else triggers a run, and an object inside the trigger prefix but
+  # outside the synced scope starts a job that finds nothing.
+  #
+  # inclusion_prefixes is an allow-list with no deny form, which is why the
+  # corpus lives under a dedicated prefix. That is also what keeps an
+  # evaluation dataset in this bucket out of the vector store: embedded
+  # reference answers would make the evaluation score the pipeline against its
+  # own corpus. modules/rag-pipeline fails the plan for that combination.
+  #
+  # Empty list = whole bucket, which is the previous behaviour and is only
+  # safe while the evaluation dataset lives in a different bucket.
+  data_source_inclusion_prefixes = (
+    var.ingestion_prefix == "" ? [] : [var.ingestion_prefix]
+  )
+
   # Without at least one source the RAG security group ends up with no
   # ingress rules at all. The LLM app tier is the only in-VPC consumer, so
   # allow it on 5432. Bedrock itself reaches the cluster through the RDS Data
@@ -274,7 +295,12 @@ module "aurora_postgres_bedrock_knowledge_base" {
 module "rag_pipeline" {
   source = "./modules/rag-pipeline"
 
-  ingestion_bucket_name   = module.documents_bucket.bucket_id
+  ingestion_bucket_name = module.documents_bucket.bucket_id
+
+  # Same variable that scopes the data source above. An empty value means the
+  # whole bucket for both, preserving the previous behaviour.
+  ingestion_prefix = var.ingestion_prefix
+
   enable_s3_trigger       = var.enable_documents_bucket_s3_trigger
   batching_window_seconds = var.rag_pipeline_batching_window_seconds
   lambda_batch_size       = var.rag_pipeline_lambda_batch_size
@@ -286,9 +312,16 @@ module "rag_pipeline" {
   results_bucket_arn      = module.evaluation_results_bucket.bucket_arn
   results_prefix          = var.evaluation_results_bucket_folder
   evaluation_model_id     = var.knowledge_base_evaluation_model_id
-  vpc_security_group_ids  = [module.security_groups.sg_app.security_group_id]
-  vpc_id                  = module.vpc.vpc_id
-  vpc_subnet_ids          = module.vpc.private_subnets
+
+  # Retrieval width for the evaluation path, and the alarm notification
+  # target. Both have module defaults, so passing them from the root is only
+  # about making them adjustable per environment without editing the module.
+  evaluation_number_of_results = var.rag_pipeline_number_of_results
+  alarm_sns_topic_arns         = var.rag_pipeline_alarm_sns_topic_arns
+
+  vpc_security_group_ids = [module.security_groups.sg_app.security_group_id]
+  vpc_id                 = module.vpc.vpc_id
+  vpc_subnet_ids         = module.vpc.private_subnets
 
   tags = var.tags
 }
