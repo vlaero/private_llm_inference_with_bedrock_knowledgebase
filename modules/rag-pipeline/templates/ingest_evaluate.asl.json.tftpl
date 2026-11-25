@@ -65,12 +65,11 @@
     "FindRunningIngestionJob": {
       "Type": "Task",
       "Resource": "arn:aws:states:::aws-sdk:bedrockagent:listIngestionJobs",
-      "Comment": "Finds the job this execution collided with, so it can be polled rather than raced. Filtering server-side to STATUS = IN_PROGRESS is what makes IngestionJobSummaries[0] unambiguous: Bedrock permits one concurrent job per data source, so at most one summary can match, and the usual fragility of picking [0] out of a list whose ordering is not controllable (there is no sortOrder parameter on this subcommand) disappears. SortBy STARTED_AT is therefore cosmetic rather than load-bearing. MaxResults 10 rather than 1 so a filter that is silently ignored still returns enough summaries for CheckAdoptableJob to diagnose, which is why NoRunningJobFound folds the raw response into its cause.",
+      "Comment": "Finds the job this execution collided with, so it can be polled rather than raced. Filtering server-side to STATUS = IN_PROGRESS is what makes IngestionJobSummaries[0] unambiguous: Bedrock permits one concurrent job per data source, so at most one summary can match, and the usual fragility of picking [0] out of a list whose ordering is not controllable disappears. MaxResults 10 rather than 1 so a filter that is silently ignored still returns enough summaries for CheckAdoptableJob to diagnose, which is why NoRunningJobFound folds the raw response into its cause. DELIBERATELY NO SortBy: the API's sortBy is a structure { attribute, order }, not a scalar, and a bare SortBy of \"STARTED_AT\" is a marshalling error that fails the task into IngestionFailed -- a failure that looks like a Catch routing problem rather than a parameter-shape problem. Because the IN_PROGRESS filter already makes the first element unambiguous, ordering buys nothing, so it is omitted rather than risked. The Filters and MaxResults shapes below were confirmed against the live API with the CLI before this revision, since a serialisation rejection here also routes to IngestionFailed.",
       "Parameters": {
         "KnowledgeBaseId": ${knowledge_base_id},
         "DataSourceId": ${data_source_id},
         "MaxResults": 10,
-        "SortBy": "STARTED_AT",
         "Filters": [
           {
             "Attribute": "STATUS",
@@ -291,7 +290,7 @@
       "Type": "Fail",
       "ErrorPath": "$.error.Error",
       "CausePath": "States.JsonToString($.error)",
-      "Comment": "Reached only from a Catch, so $.error is always present and both paths resolve. ErrorPath keeps the underlying error name (BedrockAgent.ConflictException, States.TaskFailed, ...) instead of collapsing it to a fixed string, and CausePath carries the full error object. States.JsonToString($.error) rather than a nested Cause field because Cause is optional: States.Timeout and Lambda.Unknown arrive without one, and an unresolvable reference path inside a Fail state produces a second-order States.Runtime error that hides the real failure. Note that ConflictException no longer reaches this state from StartIngestionJob -- it is routed to the adoption path above -- but it can still arrive here from FindRunningIngestionJob if the list call itself fails."
+      "Comment": "Reached only from a Catch, so $.error is always present and both paths resolve. ErrorPath keeps the underlying error name (BedrockAgent.ConflictException, States.TaskFailed, ...) instead of collapsing it to a fixed string, and CausePath carries the full error object. States.JsonToString($.error) rather than a nested Cause field because Cause is optional: States.Timeout and Lambda.Unknown arrive without one, and an unresolvable reference path inside a Fail state produces a second-order States.Runtime error that hides the real failure. Note that ConflictException no longer reaches this state from StartIngestionJob -- it is routed to the adoption path above -- but it can still arrive here from FindRunningIngestionJob if the list call itself fails, and a serialisation rejection of any parameter in that call would arrive here too. That is why the Filters and MaxResults shapes were verified against the live API with the CLI before this revision was proposed."
     },
 
     "IngestionJobUnsuccessful": {
