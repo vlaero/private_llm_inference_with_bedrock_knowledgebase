@@ -1,5 +1,5 @@
 {
-  "Comment": "Bedrock KB ingestion + evaluation pipeline",
+  "Comment": "Bedrock KB ingestion + evaluation pipeline. Two paths reach the polling loop: a path that started its own ingestion job, and a path that ADOPTED one already running. Bedrock permits only one concurrent ingestion job per data source, so a second upload batch that collides with a running sync gets ConflictException from startIngestionJob; rather than burn the retry budget and fail, that execution finds the running job and polls the same one, then evaluates it. Both paths converge on $.job = { job_id, status }, which is the only shape anything downstream reads.",
   "StartAt": "StartIngestionJob",
   "States": {
 
@@ -15,17 +15,23 @@
       "ResultPath": "$.ingestion",
       "Retry": [
         {
-          "Comment": "The knowledge base accepts only one concurrent ingestion job. A second upload batch fired while the first sync is still running hits ConflictException; back off and retry rather than failing the whole pipeline.",
+          "Comment": "Throttling only, and deliberately NOT ConflictException. Bedrock permits one concurrent ingestion job per data source, so a second batch fired while the first sync is running always collides -- retrying cannot help, because the job that holds the lock is the one this execution must wait for. ConflictException therefore falls through to the Catch below and is handed to the adoption path. Previously it was retried here with a 120 s interval and 2x backoff, which meant three attempts spanning 840 s: longer than most ingestions take, so a colliding execution sat for fourteen minutes and then failed seconds before the run it was waiting for completed. Throttling is a genuinely transient condition on a different resource, so 30 s x3 is the right budget for it.",
           "ErrorEquals": [
-            "BedrockAgent.ConflictException",
             "BedrockAgent.ThrottlingException"
           ],
-          "IntervalSeconds": 120,
+          "IntervalSeconds": 30,
           "MaxAttempts": 3,
           "BackoffRate": 2
         }
       ],
       "Catch": [
+        {
+          "Comment": "No ResultPath: the error object is deliberately discarded. This is an expected, handled condition rather than a failure, and carrying $.error forward would leave a stale error object in the output of an otherwise successful execution. The conflict is still visible in the execution history as the TaskStateExited event for this state.",
+          "ErrorEquals": [
+            "BedrockAgent.ConflictException"
+          ],
+          "Next": "InitAdoptCount"
+        },
         {
           "ErrorEquals": ["States.ALL"],
           "ResultPath": "$.error",
@@ -37,7 +43,7 @@
 
     "NormalizeStart": {
       "Type": "Pass",
-      "Comment": "Flattens the PascalCase startIngestionJob response into $.job, the stable shape every later state reads: { job_id, status }. Pass with Parameters replaces the state input with the Parameters object and then writes it at ResultPath, so $.ingestion (the raw response) is left untouched for diagnosis while $.job carries only what is needed. If this state ever fails with States.Runtime, the response shape changed -- read GetIngestionJob's TaskStateExited output in the execution history and update this one place.",
+      "Comment": "Flattens the PascalCase startIngestionJob response into $.job, the stable shape every later state reads: { job_id, status }. Pass with Parameters replaces the state input with the Parameters object and then writes it at ResultPath, so $.ingestion (the raw response) is left untouched for diagnosis while $.job carries only what is needed. If this state ever fails with States.Runtime, the response shape changed -- read GetIngestionJob's TaskStateExited output in the execution history and update this one place. The adoption path below reaches the same $.job shape without passing through here; $.ingestion is absent on that path and nothing downstream reads it.",
       "Parameters": {
         "job_id.$": "$.ingestion.IngestionJob.IngestionJobId",
         "status.$": "$.ingestion.IngestionJob.Status"
@@ -46,9 +52,104 @@
       "Next": "InitPollCount"
     },
 
+    "InitAdoptCount": {
+      "Type": "Pass",
+      "Comment": "Entry point for the adoption path, reached only when startIngestionJob returns ConflictException. Seeds the bounded retry budget used by CheckAdoptableJob. A bound is required rather than a bare loop: if listIngestionJobs never shows an IN_PROGRESS job -- because the API ignored the filter, or because the conflicting job stayed in STARTING through a slow Aurora wake-up -- an unbounded loop would silently keep the execution RUNNING until Step Functions' one-year limit, which is the same failure mode the polling cap was added to prevent.",
+      "Result": {
+        "count": 0
+      },
+      "ResultPath": "$.adopt",
+      "Next": "FindRunningIngestionJob"
+    },
+
+    "FindRunningIngestionJob": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:bedrockagent:listIngestionJobs",
+      "Comment": "Finds the job this execution collided with, so it can be polled rather than raced. Filtering server-side to STATUS = IN_PROGRESS is what makes IngestionJobSummaries[0] unambiguous: Bedrock permits one concurrent job per data source, so at most one summary can match, and the usual fragility of picking [0] out of a list whose ordering is not controllable (there is no sortOrder parameter on this subcommand) disappears. SortBy STARTED_AT is therefore cosmetic rather than load-bearing. MaxResults 10 rather than 1 so a filter that is silently ignored still returns enough summaries for CheckAdoptableJob to diagnose, which is why NoRunningJobFound folds the raw response into its cause.",
+      "Parameters": {
+        "KnowledgeBaseId": ${knowledge_base_id},
+        "DataSourceId": ${data_source_id},
+        "MaxResults": 10,
+        "SortBy": "STARTED_AT",
+        "Filters": [
+          {
+            "Attribute": "STATUS",
+            "Operator": "EQ",
+            "Values": ["IN_PROGRESS"]
+          }
+        ]
+      },
+      "ResultPath": "$.running",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "BedrockAgent.ThrottlingException",
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "IngestionFailed"
+        }
+      ],
+      "Next": "CheckAdoptableJob"
+    },
+
+    "CheckAdoptableJob": {
+      "Type": "Choice",
+      "Comment": "Two checks, in this order so a running job is adopted on the very first pass without ever consulting the budget. Only IN_PROGRESS is tested, not STARTING: the filter above cannot return a STARTING job, and the STARTING window on a cold Aurora cluster is covered by waiting and re-listing rather than by a second rule. A reference path that does not exist -- an empty IngestionJobSummaries array -- causes a rule not to match rather than an error, so the empty case falls through to the budget check and then to the wait. This is why no separate array-length test is needed, and why this Choice cannot raise States.Runtime.",
+      "Choices": [
+        {
+          "Variable": "$.running.IngestionJobSummaries[0].Status",
+          "StringEquals": "IN_PROGRESS",
+          "Next": "AdoptRunningJob"
+        },
+        {
+          "Variable": "$.adopt.count",
+          "NumericGreaterThanEquals": 20,
+          "Next": "NoRunningJobFound"
+        }
+      ],
+      "Default": "WaitForAdoptableJob"
+    },
+
+    "WaitForAdoptableJob": {
+      "Type": "Wait",
+      "Comment": "15 s x 20 attempts gives the adoption path roughly five minutes -- comfortably more than a STARTING job needs to appear under an IN_PROGRESS filter, and short enough that a genuinely misconfigured call fails while someone is still watching. This is deliberately not the polling interval: it is bounded budget, not a status poll.",
+      "Seconds": 15,
+      "Next": "IncrementAdoptCount"
+    },
+
+    "IncrementAdoptCount": {
+      "Type": "Pass",
+      "Comment": "Same States.MathAdd pattern as IncrementPollCount: a Pass state's Result is static, so the growing counter has to come from the intrinsic. ResultPath writes only $.adopt, leaving $.running to be replaced wholesale on the next list call.",
+      "Parameters": {
+        "count.$": "States.MathAdd($.adopt.count, 1)"
+      },
+      "ResultPath": "$.adopt",
+      "Next": "FindRunningIngestionJob"
+    },
+
+    "AdoptRunningJob": {
+      "Type": "Pass",
+      "Comment": "Produces the same $.job shape NormalizeStart produces, so every state from GetIngestionJob onward is unaware of which path was taken. status is included even though it is immediately superseded by NormalizeStatus, so that a GetIngestionJob failure leaves a $.job whose contents are self-explanatory in the execution history. The immediate Next is InitPollCount rather than a poll: the adopted job is running and the first wait is going to be needed anyway.",
+      "Parameters": {
+        "job_id.$": "$.running.IngestionJobSummaries[0].IngestionJobId",
+        "status.$": "$.running.IngestionJobSummaries[0].Status"
+      },
+      "ResultPath": "$.job",
+      "Next": "InitPollCount"
+    },
+
     "InitPollCount": {
       "Type": "Pass",
-      "Comment": "Seeds the polling budget used by CheckIngestionStatus. Without a counter the polling loop had no exit: an ingestion job that never reached COMPLETE/FAILED/STOPPED (for example one stuck in STARTING) left the execution RUNNING until Step Functions' one-year limit, with no failure to alarm on. The budget is checked in CheckIngestionStatus and must be kept in step with the literal there. This runs after NormalizeStart so the first wait happens regardless of the initial status -- the job is STARTING at that point and polling immediately would spend a call to learn nothing.",
+      "Comment": "Seeds the polling budget used by CheckIngestionStatus. Without a counter the polling loop had no exit: an ingestion job that never reached COMPLETE/FAILED/STOPPED (for example one stuck in STARTING) left the execution RUNNING until Step Functions' one-year limit, with no failure to alarm on. The budget is checked in CheckIngestionStatus and must be kept in step with the literal there. Reached from both paths -- after NormalizeStart, and after AdoptRunningJob -- so the budget applies to an adopted job just as it does to one this execution started. This runs before the first wait so the count starts at zero regardless of the initial status: the job is STARTING or IN_PROGRESS at this point and polling immediately would spend a call to learn nothing.",
       "Result": {
         "count": 0
       },
@@ -75,7 +176,7 @@
     "GetIngestionJob": {
       "Type": "Task",
       "Resource": "arn:aws:states:::aws-sdk:bedrockagent:getIngestionJob",
-      "Comment": "Also a generic AWS SDK integration, so the result is PascalCase (IngestionJob, Status). IngestionJobId is read from $.job.job_id, which NormalizeStart populated, never from a raw response path.",
+      "Comment": "Also a generic AWS SDK integration, so the result is PascalCase (IngestionJob, Status). IngestionJobId is read from $.job.job_id, which either NormalizeStart or AdoptRunningJob populated, never from a raw response path. Reading it from $.job rather than from a per-path variable is what lets an adopted job and a started job share this state unchanged.",
       "Parameters": {
         "KnowledgeBaseId": ${knowledge_base_id},
         "DataSourceId": ${data_source_id},
@@ -105,7 +206,7 @@
 
     "NormalizeStatus": {
       "Type": "Pass",
-      "Comment": "Second and last place that knows the API's PascalCase shape. Rebuilds $.job as { job_id, status, record }: job_id is carried forward from NormalizeStart because the poll response does not repeat it at a stable path, status is what CheckIngestionStatus branches on, and record is the whole IngestionJob object, which IngestionJobUnsuccessful folds into its failure cause because failureReasons is where Bedrock puts the actual database or parser error. Parameters are evaluated against the input before ResultPath writes, so reading $.job.job_id here still sees NormalizeStart's value even though this state then replaces $.job wholesale.",
+      "Comment": "Second and last place that knows the API's PascalCase shape. Rebuilds $.job as { job_id, status, record }: job_id is carried forward from the start or adoption path because the poll response does not repeat it at a stable path, status is what CheckIngestionStatus branches on, and record is the whole IngestionJob object, which IngestionJobUnsuccessful folds into its failure cause because failureReasons is where Bedrock puts the actual database or parser error. Parameters are evaluated against the input before ResultPath writes, so reading $.job.job_id here still sees the existing value even though this state then replaces $.job wholesale.",
       "Parameters": {
         "job_id.$": "$.job.job_id",
         "status.$": "$.ingestion_status.IngestionJob.Status",
@@ -146,7 +247,7 @@
     "RunEvaluation": {
       "Type": "Task",
       "Resource": "arn:aws:states:::lambda:invoke",
-      "Comment": "ingestion_job_id is taken from $.job.job_id. The other four values are baked in at plan time by templatefile, so an execution started from SQS -- whose input carries only trigger/object_keys/count -- still supplies the Lambda everything it needs.",
+      "Comment": "ingestion_job_id is taken from $.job.job_id, which on the adoption path is the job another execution started. That is intentional: the batch this execution was triggered by IS being covered by that job, because startIngestionJob has no per-object scope and every ingestion job re-syncs the whole data source. Evaluating under the adopted job ID keeps the report attributed to the sync that actually produced the corpus. The consequence worth knowing is that a colliding pair of executions both arrive here and both write a report for the same job -- about 35 s of model calls each at 20 questions. That is accepted rather than suppressed: the report is the only artefact confirming the corpus was evaluated, and two reports for one job differ only by model non-determinism, which is itself useful signal. The other four payload values are baked in at plan time by templatefile, so an execution started from SQS -- whose input carries only trigger/object_keys/count -- still supplies the Lambda everything it needs.",
       "Parameters": {
         "FunctionName": ${evaluation_lambda_arn},
         "Payload": {
@@ -190,20 +291,27 @@
       "Type": "Fail",
       "ErrorPath": "$.error.Error",
       "CausePath": "States.JsonToString($.error)",
-      "Comment": "Reached only from a Catch, so $.error is always present and both paths resolve. ErrorPath keeps the underlying error name (BedrockAgent.ConflictException, States.TaskFailed, ...) instead of collapsing it to a fixed string, and CausePath carries the full error object. States.JsonToString($.error) rather than a nested Cause field because Cause is optional: States.Timeout and Lambda.Unknown arrive without one, and an unresolvable reference path inside a Fail state produces a second-order States.Runtime error that hides the real failure."
+      "Comment": "Reached only from a Catch, so $.error is always present and both paths resolve. ErrorPath keeps the underlying error name (BedrockAgent.ConflictException, States.TaskFailed, ...) instead of collapsing it to a fixed string, and CausePath carries the full error object. States.JsonToString($.error) rather than a nested Cause field because Cause is optional: States.Timeout and Lambda.Unknown arrive without one, and an unresolvable reference path inside a Fail state produces a second-order States.Runtime error that hides the real failure. Note that ConflictException no longer reaches this state from StartIngestionJob -- it is routed to the adoption path above -- but it can still arrive here from FindRunningIngestionJob if the list call itself fails."
     },
 
     "IngestionJobUnsuccessful": {
       "Type": "Fail",
       "Error": "IngestionFailed",
       "CausePath": "States.Format('Ingestion job {} ended with status {}. Job record: {}', $.job.job_id, $.job.status, States.JsonToString($.job.record))",
-      "Comment": "Reached from CheckIngestionStatus on FAILED or STOPPED, where no Catch has run and $.error does not exist -- hence a static Error and a CausePath built from the normalised $.job fields. The job record is folded into the cause because failureReasons is where Bedrock puts the actual database or parser error (SQLState 42703, dimension mismatches, unparseable PDFs); without it the diagnosis needed a manual get-ingestion-job against the job ID. Error is kept as IngestionFailed so existing monitoring keyed on that name still matches. Every path referenced here is guaranteed present: NormalizeStatus always emits job_id (carried from NormalizeStart), status and record together."
+      "Comment": "Reached from CheckIngestionStatus on FAILED or STOPPED, where no Catch has run and $.error does not exist -- hence a static Error and a CausePath built from the normalised $.job fields. Reached by both the started and the adopted paths, which matters operationally: on the adoption path this failure belongs to an ingestion job another execution started, so the job ID in the cause is the one to look up, not this execution's. The job record is folded into the cause because failureReasons is where Bedrock puts the actual database or parser error (SQLState 42703, dimension mismatches, unparseable PDFs); without it the diagnosis needed a manual get-ingestion-job against the job ID. Error is kept as IngestionFailed so existing monitoring keyed on that name still matches. Every path referenced here is guaranteed present: NormalizeStatus always emits job_id, status and record together."
     },
 
     "IngestionTimedOut": {
       "Type": "Fail",
       "Error": "IngestionTimedOut",
-      "Cause": "Ingestion job did not reach a terminal status within the polling budget (240 polls at 30 s, roughly two hours). The job is NOT cancelled by this pipeline and may still be running in Bedrock: check list-ingestion-jobs before retrying, because startIngestionJob rejects a second concurrent job with ConflictException. To widen the budget, raise the NumericGreaterThanEquals value in CheckIngestionStatus; to poll less often, raise Seconds in WaitForIngestion. Cost is not the constraint (state transitions are billed per 1000), the budget exists only to guarantee the execution terminates."
+      "Cause": "Ingestion job did not reach a terminal status within the polling budget (240 polls at 30 s, roughly two hours). The job is NOT cancelled by this pipeline and may still be running in Bedrock: check list-ingestion-jobs before retrying, because startIngestionJob rejects a second concurrent job with ConflictException. On the adoption path the job in question was started by a different execution, so this failure does not imply that execution will also time out -- it has its own budget and started earlier. To widen the budget, raise the NumericGreaterThanEquals value in CheckIngestionStatus; to poll less often, raise Seconds in WaitForIngestion. Cost is not the constraint (state transitions are billed per 1000), the budget exists only to guarantee the execution terminates."
+    },
+
+    "NoRunningJobFound": {
+      "Type": "Fail",
+      "Error": "ConflictUnresolved",
+      "CausePath": "States.Format('startIngestionJob returned ConflictException, but a filtered listIngestionJobs found no IN_PROGRESS job after {} polls at 15 s. Raw last response: {}', $.adopt.count, States.JsonToString($.running))",
+      "Comment": "Reached when the adoption path exhausts its budget. Two situations produce this and the folded-in raw response distinguishes them. First, the conflicting job is still STARTING -- startIngestionJob takes the concurrency lock before the job reaches IN_PROGRESS, and a cold Aurora Serverless v2 cluster can sit in STARTING past the five-minute budget; the response will show an empty IngestionJobSummaries. Second, the Filters parameter was rejected or ignored -- in which case the response shows summaries of whatever status, including COMPLETE ones from earlier runs, which is why MaxResults is 10 and not 1. Retrying the execution is correct in the first case and futile in the second, so the response is the thing to read before acting. States.JsonToString($.running) is safe because $.running was written by ResultPath before this state; folding it in costs nothing and removes a round trip to the execution history."
     },
 
     "EvaluationFailed": {
