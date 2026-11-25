@@ -284,14 +284,24 @@ module "aurora_postgres_bedrock_knowledge_base" {
 
 # Ingest + evaluate pipeline.
 #
-# The evaluate Lambda runs inside the private subnets under sg_app. Its egress
-# to S3 (gateway endpoint) is private, but its calls to
-# bedrock-agent-runtime:RetrieveAndGenerate currently egress via the NAT
-# gateway: the bedrock-agent-runtime interface endpoint is not published in
-# ap-southeast-4 (see the catalogue comment in modules/vpc-endpoints/main.tf).
-# That is a deliberate trade-off for now. Once AWS publishes the endpoint in
-# this region, add "bedrock_agent_runtime = true" to var.vpc_endpoints and
-# tighten the sg_app / endpoint-SG path — no code change is otherwise needed.
+# The evaluate Lambda runs inside the private subnets under sg_app, so all of
+# its egress goes through this VPC's route tables. S3 (the golden dataset and
+# the results bucket) is reached through the s3 gateway endpoint;
+# bedrock-agent-runtime:RetrieveAndGenerate is reached through the
+# bedrock_agent_runtime interface endpoint, which is default-on in
+# modules/vpc-endpoints/main.tf. Neither path traverses NAT.
+#
+# No additional security-group wiring is required for the new endpoint: all
+# interface endpoints share module.vpc_endpoints_sg, and sg_app is already a
+# registered source on it for the ECR endpoints, whose traffic already proves
+# the sg_app -> endpoint-SG path on 443.
+#
+# Availability of bedrock-agent-runtime is per-region. It is published in
+# ap-northeast-2 and NOT in ap-southeast-4. A deployment in a region where it
+# is absent will fail at apply on the endpoint, in which case disable it and
+# accept NAT egress for those calls:
+#
+#   vpc_endpoints = { bedrock_agent_runtime = false }
 module "rag_pipeline" {
   source = "./modules/rag-pipeline"
 

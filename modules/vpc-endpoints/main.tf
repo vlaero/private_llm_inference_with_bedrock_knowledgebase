@@ -19,6 +19,16 @@ data "aws_region" "current" {}
 #
 # Adding an endpoint: add an entry below. Toggling one: set its key in
 # var.endpoints (root: var.vpc_endpoints).
+#
+# DEFAULT-ON SET: s3, ecr_api, ecr_dkr, ssm, ssmmessages, logs,
+# bedrock_agent_runtime. Everything else is default-off.
+#
+# bedrock_agent_runtime is on by default because the RAG pipeline's evaluate
+# Lambda runs inside a private subnet, and RetrieveAndGenerate would otherwise
+# be the one line of regular operation egressing through NAT. Enabling the
+# endpoint removes that dependency without touching the security group: every
+# interface endpoint shares the same SG, and sg_app is already a registered
+# source on it for the ECR endpoints.
 locals {
   endpoint_catalogue = {
 
@@ -61,6 +71,26 @@ locals {
 
     logs = {
       service         = "logs"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = true
+    }
+
+    # --- Default-on endpoint added for the RAG pipeline ---
+
+    # On by default: the evaluate Lambda calls
+    # bedrock-agent-runtime:RetrieveAndGenerate from a private subnet on every
+    # run, and without this endpoint each call leaves via the NAT gateway.
+    #
+    # Availability is per-region. It is published in ap-northeast-2; it is NOT
+    # published in ap-southeast-4, so a deployment there must disable it
+    # explicitly (vpc_endpoints = { bedrock_agent_runtime = false }) or the
+    # apply fails on an endpoint AWS does not offer. This is a supported
+    # configuration, not a degradation to work around silently: every
+    # RetrieveAndGenerate call then egresses through NAT, which is the
+    # behaviour before this endpoint was defaulted on.
+    bedrock_agent_runtime = {
+      service         = "bedrock-agent-runtime"
       type            = "Interface"
       private_dns     = true
       default_enabled = true
@@ -180,7 +210,7 @@ locals {
       default_enabled = false
     }
 
-    # --- Bedrock ---
+    # --- Bedrock (remaining endpoints) ---
 
     bedrock = {
       service         = "bedrock"
@@ -200,15 +230,6 @@ locals {
     # check. Enabling this will fail at apply until AWS publishes the service.
     bedrock_agent = {
       service         = "bedrock-agent"
-      type            = "Interface"
-      private_dns     = true
-      default_enabled = false
-    }
-
-    # NOT published in ap-southeast-4 as of the last describe-vpc-endpoint-services
-    # check. Enabling this will fail at apply until AWS publishes the service.
-    bedrock_agent_runtime = {
-      service         = "bedrock-agent-runtime"
       type            = "Interface"
       private_dns     = true
       default_enabled = false

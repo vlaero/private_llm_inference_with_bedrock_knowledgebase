@@ -41,8 +41,18 @@ variable "single_nat_gateway" {
 # Override map for the endpoint catalogue in modules/vpc-endpoints/main.tf.
 # Unlisted keys fall back to their catalogue default, so this map only needs
 # the endpoints you want to differ from the defaults.
-# Defaults: s3, ecr_api, ecr_dkr, ssm, ssmmessages, logs = true;
-# everything else = false.
+#
+# Defaults: s3, ecr_api, ecr_dkr, ssm, ssmmessages, logs,
+# bedrock_agent_runtime = true; everything else = false.
+#
+# bedrock_agent_runtime is on by default because the RAG pipeline's evaluate
+# Lambda runs inside a private subnet; without this endpoint every
+# RetrieveAndGenerate call egresses through the NAT gateway. It is published in
+# ap-northeast-2 and NOT in ap-southeast-4, so a deployment there must disable
+# it explicitly:
+#
+#   vpc_endpoints = { bedrock_agent_runtime = false }
+#
 # Example:
 #   vpc_endpoints = {
 #     sts             = true
@@ -54,7 +64,8 @@ variable "single_nat_gateway" {
 #   }
 # Keys unavailable in ap-southeast-4 (will fail at apply if enabled):
 # sagemaker_featurestore_runtime, bedrock_agent, bedrock_agent_runtime,
-# bedrock_agentcore.
+# bedrock_agentcore. Note that bedrock_agent_runtime is default-on, so a
+# deployment in ap-southeast-4 must disable it rather than merely not enable it.
 #
 # --- Setting this from the environment ---
 # This variable is a map(bool), so TF_VAR_vpc_endpoints must hold an HCL
@@ -67,7 +78,7 @@ variable "single_nat_gateway" {
 #   export TF_VAR_vpc_endpoints='{ s3 = false }'
 #
 # There is no "enable only these" mode: the map above yields STS + KMS +
-# Secrets Manager *plus* the six defaults. Turning a default-on endpoint off
+# Secrets Manager *plus* the seven defaults. Turning a default-on endpoint off
 # means naming it with false.
 #
 # Precedence is the reverse of what most people expect: environment variables
@@ -211,7 +222,7 @@ variable "ecr_public_ecr_repository_prefix" {
 
 variable "ecr_public_upstream_registry_url" {
   type        = string
-  description = "The registry URL to cache (e.g., 'ghcr.io' for github)"
+  description = "The registry URL to cache (e.g., 'public.ecr.aws' for github)"
   default     = "public.ecr.aws"
 }
 
