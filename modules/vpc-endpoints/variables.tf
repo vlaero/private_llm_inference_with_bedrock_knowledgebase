@@ -36,8 +36,22 @@ variable "endpoints" {
     default. Set a key to false to explicitly skip an endpoint that is
     enabled by default.
 
-    Defaults: s3, ecr_api, ecr_dkr, ssm, ssmmessages, logs = true;
-    everything else = false.
+    Defaults: s3, ecr_api, ecr_dkr, ssm, ssmmessages, logs,
+    bedrock_agent_runtime = true; everything else = false.
+
+    bedrock_agent_runtime is on by default so the RAG pipeline's evaluate
+    Lambda, which runs in a private subnet, can call
+    bedrock-agent-runtime:RetrieveAndGenerate without egress through the NAT
+    gateway. Availability is per-region: the endpoint is published in
+    ap-northeast-2 and NOT in ap-southeast-4, so a deployment in a region
+    where it is absent must disable it explicitly or fail at apply on an
+    endpoint AWS does not offer:
+
+      endpoints = { bedrock_agent_runtime = false }
+
+    Disabling it is a supported configuration, not a degradation to work
+    around silently: every RetrieveAndGenerate call then leaves through NAT,
+    which is the behaviour before the endpoint was defaulted on.
   EOT
   type        = map(bool)
   default     = {}
