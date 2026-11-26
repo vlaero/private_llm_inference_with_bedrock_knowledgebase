@@ -141,10 +141,12 @@ execution, three times in a row, park in the ingestion dead-letter queue for
 validation, unusually large batches) — a failure inside the state machine
 after it started is not represented here.
 
-The queue URL is a root output, so inspecting it needs no state parsing:
+Both queue URLs are root outputs, so inspecting the DLQ and replaying into the
+buffer queue both work without state parsing:
 
 ~~~bash
 DLQ_URL=$(tofu output -raw rag_pipeline_dlq_url)
+MAIN_URL=$(tofu output -raw rag_pipeline_queue_url)
 
 # Peek at up to 10 messages (does not delete them):
 aws sqs receive-message \
@@ -164,14 +166,12 @@ aws sqs get-queue-attributes \
 ~~~
 
 There is no built-in replay path in SQS. After fixing the cause, send the
-body (`Messages[].Body` from the receive response) back to the main queue.
-The main queue's URL is not a root output, so read it from state:
+body (`Messages[].Body` from the receive response) back to the main queue:
 
 ~~~bash
-MAIN_URL=$(tofu state show module.rag_pipeline.aws_sqs_queue.ingestion_events \
-  | awk -F= '/^ *url +/ {gsub(/[" ]/,"",$2); print $2; exit}')
-
-aws sqs send-message --queue-url "$MAIN_URL" --message-body '<body>'
+aws sqs send-message \
+  --queue-url "$(tofu output -raw rag_pipeline_queue_url)" \
+  --message-body '<body>'
 ~~~
 
 ## Query the model endpoint

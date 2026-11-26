@@ -74,10 +74,10 @@ output "knowledge_base_data_source_id" {
 }
 
 # --- Ingest + evaluate pipeline ---
-# The state machine, the evaluate Lambda and the dead-letter queue are created
-# by the rag-pipeline module, so their identifiers are outputs rather than
-# inputs. Exposing them at the root is what makes `tofu output -raw ...`
-# sufficient for start-execution, lambda invoke and DLQ inspection, instead of
+# The state machine, the two queues and the evaluate Lambda are created by the
+# rag-pipeline module, so their identifiers are outputs rather than inputs.
+# Exposing them at the root is what makes `tofu output -raw ...` sufficient for
+# start-execution, lambda invoke, DLQ inspection and message replay, instead of
 # a `tofu state show` plus an awk parse.
 
 output "rag_pipeline_state_machine_arn" {
@@ -93,6 +93,11 @@ output "evaluation_lambda_arn" {
 output "evaluation_lambda_name" {
   description = "Name of the evaluate Lambda. Convenient for `aws lambda invoke --function-name` and for locating the function's CloudWatch log group, /aws/lambda/<name>."
   value       = module.rag_pipeline.evaluation_lambda_name
+}
+
+output "rag_pipeline_queue_url" {
+  description = "URL of the ingestion-events buffer queue, the queue the start Lambda reads. Needed to replay a DLQ message after fixing its cause: `aws sqs send-message --queue-url $(tofu output -raw rag_pipeline_queue_url)`. Also useful for a queue-depth check while an upload is in flight."
+  value       = module.rag_pipeline.sqs_queue_url
 }
 
 output "rag_pipeline_dlq_url" {

@@ -9,24 +9,25 @@
 | `knowledge_base_id`, `knowledge_base_data_source_id` | Bedrock |
 | `rag_pipeline_state_machine_arn` | Target for `aws stepfunctions start-execution` |
 | `evaluation_lambda_arn`, `evaluation_lambda_name` | Target for `aws lambda invoke` when re-evaluating; the name is also the CloudWatch log group suffix |
-| `rag_pipeline_dlq_url` | Target for `aws sqs receive-message` / `send-message` when inspecting or replaying a parked batch |
+| `rag_pipeline_queue_url` | Target for `aws sqs send-message` when replaying a parked batch |
+| `rag_pipeline_dlq_url` | Target for `aws sqs receive-message` when inspecting a parked batch |
 | `documents_bucket_arn`, `documents_bucket_id` | Source corpus |
 | `evaluation_results_bucket_id`, `evaluation_results_bucket_arn` | Results store; `RESULTS_BUCKET` for `scripts/verify_ingestion.sh` |
 | `private_zone_id`, `private_zone_name`, `llm_fqdn` | DNS; `llm_fqdn` is computed, no record is created by the module |
 | `nat_eip`, `nat_eip_allocation_id` | Declared in `eip.tf`, not `outputs.tf` |
 
 Every identifier an operator needs for day-to-day work is re-exported at the
-root. The `rag_pipeline` module additionally exports `start_pipeline_lambda_name`,
-`sqs_queue_arn`, `sqs_queue_url` and `sqs_dlq_arn`; those four are not
-re-exported, so read them from state:
+root, so no operational task in this document requires `tofu state show`. The
+`rag_pipeline` module additionally exports `start_pipeline_lambda_name` and
+`sqs_queue_arn`; those two are not re-exported, so read them from state:
 
 ~~~bash
 tofu state show module.rag_pipeline.aws_lambda_function.start_pipeline
 tofu state show module.rag_pipeline.aws_sqs_queue.ingestion_events
 ~~~
 
-The evaluate Lambda and the dead-letter queue both have root outputs, so
-neither needs state parsing:
+The evaluate Lambda, the buffer queue and the dead-letter queue all have root
+outputs, so neither invocation nor queue inspection needs state parsing:
 
 ~~~bash
 aws lambda invoke \
@@ -34,6 +35,10 @@ aws lambda invoke \
   --payload '{"ingestion_job_id":"<job-id>"}' \
   --cli-binary-format raw-in-base64-out \
   /dev/stdout
+
+aws sqs get-queue-attributes \
+  --queue-url "$(tofu output -raw rag_pipeline_queue_url)" \
+  --attribute-names ApproximateNumberOfMessages
 
 aws sqs get-queue-attributes \
   --queue-url "$(tofu output -raw rag_pipeline_dlq_url)" \
