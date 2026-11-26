@@ -168,24 +168,34 @@ sql() {
 }
 
 echo "== 1. Ingestion job =="
-# No --sort-by / --sort-order here on purpose.
+# No --sort-by / --sort-order here, but NOT for the reason an earlier
+# revision of this comment gave. listIngestionJobs does have a sortBy
+# parameter; what it does not have is a scalar one. sortBy is a structure:
 #
-# ListIngestionJobs exposes sortBy (sole value STARTED_AT) and nothing else --
-# there is no sortOrder parameter on this subcommand, unlike some other AWS
-# list APIs. Passing --sort-order exits with:
+#   --sort-by '{"attribute":"STARTED_AT","order":"DESCENDING"}'
 #
-#   Unknown options: --sort-order, DESCENDING
+# The shorthand form is accepted too:
 #
-# (the CLI comma-joins the tokens it could not parse, which is why the flag
-# and its value appear as one message.) The ordering is therefore done
-# client-side over a small page, which also pins the meaning of [0] to
-# "newest" regardless of what the service's default order is.
+#   --sort-by attribute=STARTED_AT,order=DESCENDING
 #
-# to_string() around startedAt keeps sort_by() from erroring if a summary
-# arrives without a startedAt -- sort_by requires the expression to yield a
-# comparable value for every element, not just most of them.
+# Handing it the bare scalar fails:
 #
-# Two readings that need care:
+#   ParamValidation: Error parsing parameter '--sort-by': Expected: '=',
+#   received: 'EOF' for input: STARTED_AT
+#
+# And there is no top-level --sort-order parameter at all -- the order lives
+# inside sortBy -- so '--sort-order DESCENDING' fails as
+# "Unknown options: --sort-order, DESCENDING". An earlier revision of this
+# comment claimed sortBy had no order to set at all; that was wrong, and the
+# two messages above are what the two failure modes actually look like.
+#
+# The script omits the flags anyway, because the projection below already
+# sorts client-side. to_string() around startedAt is what makes sort_by()
+# total: it yields a comparable value for every element even when a summary
+# arrives without a startedAt, so the reverse(sort_by(...))[0] below is
+# meaningful without further guards.
+#
+# Two readings of the result need care:
 #   - description null means the job was started by a direct CLI/SDK call
 #     rather than by the state machine, which stamps "Triggered by S3 document
 #     upload batch". A hand-started job has no execution behind it, so no
@@ -311,7 +321,10 @@ echo
 
 echo "== 5. Latest evaluation =="
 if [[ -z "$RESULTS_BUCKET" ]]; then
-  echo "RESULTS_BUCKET unset; skipping. Invoke the Lambda directly instead:"
+  echo "RESULTS_BUCKET unset; skipping. Get it with:"
+  echo "  tofu output -raw evaluation_results_bucket_id"
+  echo "then re-run with RESULTS_BUCKET set. Invoking the Lambda directly also"
+  echo "works, but skips the read-back this section provides:"
   echo "  aws lambda invoke --function-name $EVAL_FUNCTION_NAME --region $REGION \\"
   echo "    --payload '{\"ingestion_job_id\":\"<job-id>\"}' \\"
   echo "    --cli-binary-format raw-in-base64-out /dev/stdout"
@@ -363,7 +376,9 @@ if [[ -n "$RESULTS_BUCKET" ]]; then
     echo "Current contents:"
     aws s3api list-objects-v2 --region "$REGION" --bucket "$RESULTS_BUCKET" --prefix "$PREFIX" --query 'Contents[].[Key,Size,LastModified]' --output table 2>/dev/null || true
     echo
-    echo "Trigger an evaluation without waiting for an upload:"
+    echo "Section 7 below reports the prefix the Lambda is actually configured"
+    echo "with; if it differs, this search looked in the wrong place. To"
+    echo "trigger an evaluation without waiting for an upload:"
     echo "  aws lambda invoke --function-name $EVAL_FUNCTION_NAME \\"
     echo "    --region $REGION --cli-binary-format raw-in-base64-out \\"
     echo "    --payload '{\"ingestion_job_id\":\"<job-id>\"}' /dev/stdout"
@@ -442,36 +457,74 @@ else
     echo "  aws stepfunctions describe-execution --region $REGION --execution-arn $NEWEST_ARN --query '{status:status,error:error,cause:cause}' --output json"
   fi
 
-  # ORDER MATTERS. NormalizeStart is tested FIRST because it is the only
-  # marker unique to the fixed revision: IngestionTimedOut appears in both
-  # revisions, and the camelCase probe below can match a Comment string --
-  # the fixed ASL documents the old broken path in NormalizeStart's comment,
-  # so a naive 'ingestionJob\.' test would report a false positive against a
-  # correct deployment.
+  # ORDER MATTERS, and the markers are nested: every revision contains the
+  # previous revision's markers, so the newest test runs first. Testing the
+  # oldest first would match the oldest generation and report an ancient
+  # definition as current.
   #
-  #   NormalizeStart   present only in the revision that flattens the
-  #                    PascalCase startIngestionJob response into $.job.
-  #   ingestionJob.    a raw camelCase path, present only in the broken
-  #                    revision (or its documentation).
+  #   InitRestartCount   the restart-budget revision. Absent: a conflict
+  #                      whose lock holder has already finished still waits
+  #                      out the adopt budget and ends on NoRunningJobFound
+  #                      instead of re-attempting startIngestionJob, so a
+  #                      benign race still fails the execution.
+  #   AdoptRunningJob    the conflict-adoption revision. Absent: a collision
+  #                      still exhausts the retry budget and reports FAILED.
+  #                      The adoption path has two generations and their
+  #                      behaviours differ materially, so this branch is
+  #                      split on the presence of the direct-list call:
+  #                      the first generation called
+  #                      aws-sdk:bedrockagent:listIngestionJobs inline, with
+  #                      Filters + MaxResults + index, which was observed to
+  #                      miss a running job that sat beyond the first page;
+  #                      the second delegates the lookup to a small Lambda
+  #                      that paginates the full list.
+  #   NormalizeStart     the PascalCase normalisation, from the revision that
+  #                      flattens startIngestionJob's response into $.job.
+  #   ingestionJob.      a raw camelCase path, present only in the oldest
+  #                      broken shape or in a hand-edited definition.
   #
-  # Both are greps over the deployed definition, so they describe what will
-  # run next, not what has run.
+  # The 'ingestionJob\.' test is deliberately placed LAST among the shape
+  # tests: the fixed ASL documents the old camelCase path inside a Comment,
+  # so a naive positive would report false positives against correct
+  # deployments. Reaching it therefore requires NormalizeStart to be absent,
+  # which only the broken generation or a hand edit satisfies.
+  #
+  # Every test is a grep over the deployed definition, so it describes what
+  # will run next, not what has already run.
   echo
   echo "-- deployed definition check --"
   DEFINITION=$(aws stepfunctions describe-state-machine --region "$REGION" --state-machine-arn "$SM_ARN" --query definition --output text 2>/dev/null || true)
 
-  if printf '%s' "$DEFINITION" | grep -q 'NormalizeStart'; then
-    echo "deployed ASL contains NormalizeStart: the SDK response is normalised"
-    echo "into \$.job, so a States.Runtime failure above is NOT a casing problem"
-    echo "and the cause above is the real one."
+  if printf '%s' "$DEFINITION" | grep -q 'InitRestartCount'; then
+    echo "deployed ASL contains InitRestartCount: the restart budget and the"
+    echo "discovery Lambda are both applied, so a States.Runtime failure above"
+    echo "is NOT a revision problem and the cause above is the real one."
+  elif printf '%s' "$DEFINITION" | grep -q 'AdoptRunningJob'; then
+    if printf '%s' "$DEFINITION" | grep -q 'aws-sdk:bedrockagent:listIngestionJobs'; then
+      echo "deployed ASL has the first-generation adoption path: it calls"
+      echo "listIngestionJobs directly with Filters + MaxResults + index,"
+      echo "which was observed to miss a running job beyond the first page."
+      echo "The execution will park on NoRunningJobFound while a job holds"
+      echo "the lock. Run tofu apply to pick up the discovery Lambda and the"
+      echo "restart budget."
+    else
+      echo "deployed ASL contains AdoptRunningJob but not InitRestartCount:"
+      echo "the discovery Lambda is applied, but the restart budget is not."
+      echo "A collision whose lock holder has already finished will wait out"
+      echo "the adopt budget and end on NoRunningJobFound instead of"
+      echo "re-attempting the start. Run tofu apply."
+    fi
+  elif printf '%s' "$DEFINITION" | grep -q 'NormalizeStart'; then
+    echo "deployed ASL contains NormalizeStart but no adoption path, so a"
+    echo "ConflictException still fails the execution. Run tofu apply to"
+    echo "pick up the adoption and restart states."
   elif printf '%s' "$DEFINITION" | grep -q 'ingestionJob\.'; then
     echo "deployed ASL contains a raw camelCase path (ingestionJob.) and no"
     echo "NormalizeStart. The generic aws-sdk:bedrockagent integration returns"
     echo "PascalCase keys, so GetIngestionJob fails with States.Runtime about"
-    echo "30 s into the execution and RunEvaluation is never reached. Apply the"
-    echo "ASL with the NormalizeStart state and start a new execution."
+    echo "30 s into the execution and RunEvaluation is never reached."
   elif printf '%s' "$DEFINITION" | grep -q 'IngestionTimedOut'; then
-    echo "deployed ASL has the polling cap but no NormalizeStart state. Either"
+    echo "deployed ASL has the polling cap but no normalisation state. Either"
     echo "the definition predates the casing fix, or it was edited by hand."
     echo "Run tofu apply and compare describe-state-machine against"
     echo "templates/ingest_evaluate.asl.json.tftpl."
@@ -489,7 +542,9 @@ echo "== 7. Evaluate Lambda inputs =="
 # missing NAT egress still produces a report and a SUCCEEDED execution. A
 # FAILED execution therefore means the failure is OUTSIDE the per-item try --
 # the lambda:invoke call itself, load_golden_dataset(), s3.put_object(), or a
-# crash at import. Everything below checks those in order.
+# crash at import. Everything below checks those in order, and also surfaces
+# the two environment values (RESULTS_PREFIX, EVALUATION_NUMBER_OF_RESULTS)
+# that decide where the report lands and what it is comparable against.
 CONFIG_JSON=$(aws lambda get-function-configuration --region "$REGION" --function-name "$EVAL_FUNCTION_NAME" --query '{env:Environment.Variables,timeout:Timeout,codeSha:CodeSha256,lastModified:LastModified}' --output json 2>/dev/null || true)
 
 if [[ -z "$CONFIG_JSON" ]]; then
@@ -497,39 +552,102 @@ if [[ -z "$CONFIG_JSON" ]]; then
 else
   printf '%s\n' "$CONFIG_JSON" | jq .
 
-  # The dataset URI the Lambda will actually use. Kept separate from the
-  # script's own GOLDEN_DATASET_URI because the two are easy to disagree
-  # about: the deployment value lives in tfvars, the script value on the
-  # command line, and only the deployment value is read by the handler
-  # unless the execution payload overrides it.
+  # Three environment values read from the deployment rather than from this
+  # shell. Kept separate from this script's own GOLDEN_DATASET_URI and
+  # RESULTS_PREFIX because the two are easy to disagree about: the deployment
+  # values live in tfvars, the script values on the command line, and only
+  # the deployment values are read by the handler unless the execution
+  # payload overrides them.
   LAMBDA_GOLDEN=$(printf '%s' "$CONFIG_JSON" | jq -r '.env.GOLDEN_DATASET_URI // empty')
+  LAMBDA_RESULTS_PREFIX=$(printf '%s' "$CONFIG_JSON" | jq -r '.env.RESULTS_PREFIX // empty')
+  LAMBDA_NUM_RESULTS=$(printf '%s' "$CONFIG_JSON" | jq -r '.env.EVALUATION_NUMBER_OF_RESULTS // empty')
 
   echo
-  echo "lambda golden dataset: ${LAMBDA_GOLDEN:-<unset>}"
+  echo "lambda golden dataset:    ${LAMBDA_GOLDEN:-<unset>}"
+  echo "lambda results prefix:    ${LAMBDA_RESULTS_PREFIX:-<unset>}"
+  echo "lambda number of results: ${LAMBDA_NUM_RESULTS:-<unset>}"
 
+  # --- golden dataset ---
   if [[ -z "$LAMBDA_GOLDEN" ]]; then
-    echo "The handler raises ValueError(\"golden_dataset_uri is required\") in"
-    echo "that case, which fails the invocation and the execution."
+    echo
+    echo "PROBLEM: GOLDEN_DATASET_URI is not set on the Lambda. The handler"
+    echo "raises ValueError(\"golden_dataset_uri is required\") in that case,"
+    echo "which fails the invocation and the execution."
   elif [[ "$LAMBDA_GOLDEN" == */ ]]; then
     # A trailing slash means a PREFIX. load_golden_dataset passes the key
     # straight to s3.get_object, which needs an object key, so this raises
     # NoSuchKey -- outside the per-item try, so the whole invocation fails and
     # RunEvaluation is caught into EvaluationFailed. The execution then stops
     # within a second of the polling wait, which is the signature to look for.
-    echo "PROBLEM: this ends with '/', so it is a prefix, not an object key."
-    echo "load_golden_dataset() calls s3.get_object with this key, which raises"
-    echo "NoSuchKey -- outside the per-item try -- so the invocation fails and"
-    echo "the execution ends EvaluationFailed about 30 s after starting (the"
-    echo "polling wait) with no evaluation written."
+    echo
+    echo "PROBLEM: GOLDEN_DATASET_URI ends with '/', so it is a prefix, not an"
+    echo "object key. load_golden_dataset() calls s3.get_object with this key,"
+    echo "which raises NoSuchKey -- outside the per-item try -- so the"
+    echo "invocation fails and the execution ends EvaluationFailed about 30 s"
+    echo "after starting (the polling wait) with no evaluation written."
     echo "Set var.golden_dataset_s3_uri to the full object URI, which also"
     echo "re-scopes the Lambda's s3:GetObject grant to that object:"
     echo "  s3://<bucket>/<prefix>/aws_rag_golden_dataset.jsonl"
   elif [[ -n "$GOLDEN_DATASET_URI" && "$LAMBDA_GOLDEN" != "$GOLDEN_DATASET_URI" ]]; then
+    echo
     echo "script golden dataset: $GOLDEN_DATASET_URI"
-    echo "The two differ. The handler reads the deployment value above unless"
-    echo "the execution payload carries golden_dataset_uri, which the ASL does"
-    echo "supply -- from the same variable. Treat a difference as a sign the"
-    echo "tfvars value and this script disagree about the corpus."
+    echo "The deployment and this script disagree. The handler reads the"
+    echo "deployment value above unless the execution payload carries"
+    echo "golden_dataset_uri, which the ASL does supply -- from the same"
+    echo "variable. Treat a difference as a sign the tfvars value and this"
+    echo "script disagree about the corpus."
+  fi
+
+  # --- results prefix ---
+  #
+  # The handler writes to f"{results_prefix.rstrip('/')}/...". If the
+  # deployment value differs from this script's RESULTS_PREFIX, section 5
+  # above searched the wrong prefix and its "no objects" message described
+  # the script's guess, not the pipeline's behaviour.
+  #
+  # Trailing slashes are stripped on both sides for the comparison because
+  # the module's own default carries one ("evaluation-results/") while the
+  # root's does not ("evaluation-results"); after stripping they mean the
+  # same thing, so a mismatch below is a real mismatch.
+  if [[ -z "$LAMBDA_RESULTS_PREFIX" ]]; then
+    echo
+    echo "PROBLEM: RESULTS_PREFIX is not set on the Lambda, so the handler"
+    echo "falls back to its own default 'evaluations/' (see RESULTS_PREFIX"
+    echo "in evaluate/handler.py). Section 5 above looked under"
+    echo "'${RESULTS_PREFIX%/}/' and would miss every report."
+  elif [[ "${LAMBDA_RESULTS_PREFIX%/}" != "${RESULTS_PREFIX%/}" ]]; then
+    echo
+    echo "script results prefix:   ${RESULTS_PREFIX}"
+    echo "lambda results prefix:   ${LAMBDA_RESULTS_PREFIX}"
+    echo "After stripping trailing slashes these differ, so section 5 above"
+    echo "searched a different prefix from the one the pipeline writes to."
+    echo "Re-run with:"
+    echo "  RESULTS_PREFIX='${LAMBDA_RESULTS_PREFIX%/}'"
+  fi
+
+  # --- number of results ---
+  #
+  # Recorded in every report's metadata as number_of_results, because it is
+  # part of the measurement conditions: two reports at different widths are
+  # not comparable. Printed here so any report-to-report comparison can be
+  # checked against the deployment that produced each one.
+  if [[ -z "$LAMBDA_NUM_RESULTS" ]]; then
+    echo
+    echo "note: EVALUATION_NUMBER_OF_RESULTS is not set on the Lambda, so the"
+    echo "handler uses its own default of 5 (RETRIEVAL_NUMBER_OF_RESULTS in"
+    echo "evaluate/handler.py)."
+  elif [[ ! "$LAMBDA_NUM_RESULTS" =~ ^[0-9]+$ ]]; then
+    echo
+    echo "PROBLEM: EVALUATION_NUMBER_OF_RESULTS is not a non-negative integer:"
+    echo "  '$LAMBDA_NUM_RESULTS'"
+    echo "The handler calls int() on it at import, so the function raises"
+    echo "before running any question, and every execution fails."
+  elif (( LAMBDA_NUM_RESULTS < 1 || LAMBDA_NUM_RESULTS > 25 )); then
+    echo
+    echo "note: EVALUATION_NUMBER_OF_RESULTS is $LAMBDA_NUM_RESULTS, outside"
+    echo "the 1-25 range the module's own validation enforces. The handler"
+    echo "will still call RetrieveAndGenerate with it, but the value is"
+    echo "outside what the module and its documentation describe as supported."
   fi
 fi
 

@@ -111,3 +111,22 @@ output "documents_bucket_id" {
   description = "id of the documents bucket."
   value       = module.documents_bucket.bucket_id
 }
+
+# --- evaluation-results bucket ---
+#
+# Exported so that scripts/verify_ingestion.sh's RESULTS_BUCKET can be filled
+# in from `tofu output` rather than from `tofu state show` or from reading the
+# evaluate Lambda's environment. The bucket name embeds an md5 hash of
+# project/environment/region/account (see local.name_hash in
+# modules/platform/evaluation-results-bucket/main.tf), so it cannot be
+# derived by eye from the other variables.
+
+output "evaluation_results_bucket_id" {
+  description = "Name of the evaluation-results bucket. This is what RESULTS_BUCKET expects, and what the evaluate Lambda reads from its own environment."
+  value       = module.evaluation_results_bucket.bucket_id
+}
+
+output "evaluation_results_bucket_arn" {
+  description = "ARN of the evaluation-results bucket. Passed to module.rag_pipeline as results_bucket_arn and to the evaluate IAM policy's write statement."
+  value       = module.evaluation_results_bucket.bucket_arn
+}
