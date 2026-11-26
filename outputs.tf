@@ -99,3 +99,15 @@ output "llm_fqdn" {
   description = "Fully-qualified name the instance userdata writes into the private zone. Resolvable only from inside the VPC."
   value       = module.dns.fqdn
 }
+
+# --- documents bucket ---
+
+output "documents_bucket_arn" {
+  description = "ARN of the documents bucket."
+  value       = module.documents_bucket.bucket_arn
+}
+
+output "documents_bucket_id" {
+  description = "id of the documents bucket."
+  value       = module.documents_bucket.bucket_id
+}
