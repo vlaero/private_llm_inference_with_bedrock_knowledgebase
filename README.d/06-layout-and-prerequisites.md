@@ -33,10 +33,6 @@
   `knowledge_base_evaluation_model_id`. If the evaluation model is only
   invocable through a cross-region inference profile in this region,
   supply the profile ARN — the IAM policy handles both forms.
-- `python3.14` Lambda runtime published in `aws_region`. If your region
-  lags behind, overriding `runtime = "python3.12"` on both Lambda resources
-  in `modules/rag-pipeline/main.tf` is safe — the handler code is clean on
-  either runtime.
 - Six variables with no defaults: `dockerhub_username`,
   `dockerhub_password`, `github_username`, `github_password`,
   `knowledge_base_evaluation_model_id`, `golden_dataset_s3_uri`.
