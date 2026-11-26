@@ -53,14 +53,70 @@ variable "master_username" {
 
 variable "min_capacity" {
   type        = number
-  description = "Minimum ACUs (Aurora Capacity Units) for Serverless v2 scaling"
+  description = <<-EOT
+    Minimum ACUs (Aurora Capacity Units) for Serverless v2 scaling.
+
+    0 is a special value: it enables auto-pause, so the cluster scales to zero
+    and stops billing for compute after seconds_until_auto_pause with no
+    connections. Any other value keeps at least one ACU provisioned
+    continuously, which is the dominant fixed cost of an idle deployment.
+
+    Auto-pause is only supported with a Serverless v2 engine version AWS
+    supports for scale-to-zero, and the resume is not instantaneous -- the
+    first query after a pause waits for the cluster to come back, typically
+    tens of seconds. Ingestion absorbs that inside its polling loop; a
+    RetrieveAndGenerate issued immediately after a long idle period does not.
+
+    The default is unchanged at 0.5 so this module keeps its previous
+    behaviour unless a caller opts in.
+  EOT
   default     = 0.5
+
+  validation {
+    condition     = var.min_capacity >= 0
+    error_message = "min_capacity must be 0 (auto-pause) or at least 0.5. Values between 0 and 0.5 are not valid Aurora capacity units."
+  }
 }
 
 variable "max_capacity" {
   type        = number
   description = "Maximum ACUs (Aurora Capacity Units) for Serverless v2 scaling"
   default     = 2.0
+
+  validation {
+    # Reachable only because min_capacity now accepts 0: without this, a
+    # caller could set both to 0 and produce a cluster that scales to zero and
+    # never comes back up, since nothing would allow it to acquire capacity.
+    condition     = var.max_capacity >= 0.5
+    error_message = "max_capacity must be at least 0.5. Setting it to 0 alongside min_capacity = 0 leaves the cluster with no capacity to scale into."
+  }
+}
+
+variable "seconds_until_auto_pause" {
+  type        = number
+  description = <<-EOT
+    Idle seconds before an auto-pausing cluster scales to zero.
+
+    Only applied when min_capacity is 0 -- the argument is omitted entirely
+    otherwise, because Aurora accepts SecondsUntilAutoPause only when
+    MinCapacity is 0 (see the resource in main.tf).
+
+    AWS accepts 300 to 86400. The floor of 300 s is why this cannot be tuned
+    down to something like 60 for a tight cost profile: a shorter window would
+    spend more time resuming than serving for a workload that runs a few times
+    a day.
+
+    The trade-off is resume latency. Every pause costs one cold start on the
+    next query, so a value at the low end of the range suits a workload with
+    occasional bursts, while a high value suits one that is idle for days and
+    values predictability over the last few dollars of compute.
+  EOT
+  default     = 300
+
+  validation {
+    condition     = var.seconds_until_auto_pause >= 300 && var.seconds_until_auto_pause <= 86400
+    error_message = "seconds_until_auto_pause must be between 300 (5 minutes, the AWS minimum) and 86400 (24 hours)."
+  }
 }
 
 variable "engine_version" {

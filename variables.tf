@@ -383,13 +383,36 @@ variable "zone_name" {
 # writes vectors through the RDS Data API.
 
 variable "aurora_postgres_min_acus" {
-  description = "Minimum ACUs for the Aurora Serverless v2 cluster"
+  description = <<-EOT
+    Minimum ACUs for the Aurora Serverless v2 cluster.
+
+    0 is a special value and the only way to take the database out of the
+    idle bill without destroying it: it enables auto-pause, so the cluster
+    scales to zero and stops billing for compute once it has been idle for
+    var.aurora_postgres_seconds_until_auto_pause. Any other value keeps at
+    least that much capacity provisioned continuously, which is the largest
+    fixed cost in an otherwise idle deployment.
+
+    Two consequences worth weighing before choosing 0:
+
+      - Resume is not instant. The first query after a pause waits for the
+        cluster to acquire capacity, typically tens of seconds. The ingest
+        path absorbs that inside its own polling loop; a RetrieveAndGenerate
+        issued after a long idle period waits for it directly.
+      - Auto-pause depends on the engine version supporting scale-to-zero.
+        An engine that does not will accept the setting and never pause, so
+        verify with `aws rds describe-db-clusters` that the cluster actually
+        reaches the paused state rather than assuming it from the apply.
+
+    Values between 0 and 0.5 are not valid capacity units and are rejected at
+    plan time.
+  EOT
   type        = number
   default     = 0.5
 
   validation {
-    condition     = var.aurora_postgres_min_acus >= 0.5
-    error_message = "aurora_postgres_min_acus must be at least 0.5 ACU, the Aurora Serverless v2 minimum."
+    condition     = var.aurora_postgres_min_acus >= 0
+    error_message = "aurora_postgres_min_acus must be 0 (auto-pause) or at least 0.5. Values between 0 and 0.5 are not valid Aurora capacity units."
   }
 }
 
@@ -401,6 +424,29 @@ variable "aurora_postgres_max_acus" {
   validation {
     condition     = var.aurora_postgres_max_acus >= var.aurora_postgres_min_acus
     error_message = "aurora_postgres_max_acus must be greater than or equal to aurora_postgres_min_acus."
+  }
+}
+
+variable "aurora_postgres_seconds_until_auto_pause" {
+  description = <<-EOT
+    Idle seconds before the cluster scales to zero. Only applied when
+    aurora_postgres_min_acus is 0; Aurora accepts SecondsUntilAutoPause only
+    with a minimum capacity of 0, so the argument is omitted otherwise.
+
+    AWS accepts 300 to 86400. The floor of 300 s is why this cannot be tuned
+    to something like 60: a shorter window would spend more time resuming
+    than serving for a workload that runs a few times a day.
+
+    Longer values trade a few dollars of compute for fewer cold starts. The
+    default of 300 is the most aggressive setting AWS allows, appropriate when
+    the goal is minimum idle cost and occasional latency is acceptable.
+  EOT
+  type        = number
+  default     = 300
+
+  validation {
+    condition     = var.aurora_postgres_seconds_until_auto_pause >= 300 && var.aurora_postgres_seconds_until_auto_pause <= 86400
+    error_message = "aurora_postgres_seconds_until_auto_pause must be between 300 (5 minutes, the AWS minimum) and 86400 (24 hours)."
   }
 }
 

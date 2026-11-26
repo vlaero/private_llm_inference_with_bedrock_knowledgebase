@@ -220,8 +220,15 @@ module "aurora_postgres_bedrock_knowledge_base" {
   aws_region              = var.aws_region
   vpc_id                  = module.vpc.vpc_id
   subnet_ids              = module.vpc.database_subnets
-  min_capacity            = var.aurora_postgres_min_acus
-  max_capacity            = var.aurora_postgres_max_acus
+
+  # Capacity. Setting min to 0 enables auto-pause, which is the only way to
+  # take the database out of the idle bill without destroying it; the pause
+  # window is only honoured in that case. Both have defaults, so a deployment
+  # that does not care about idle cost needs to set neither.
+  min_capacity             = var.aurora_postgres_min_acus
+  max_capacity             = var.aurora_postgres_max_acus
+  seconds_until_auto_pause = var.aurora_postgres_seconds_until_auto_pause
+
   engine_version          = var.aurora_postgres_engine_ver
   embedding_model_id      = var.embedding_model_id
 

@@ -30,6 +30,12 @@ locals {
     ? var.vector_dimension
     : try(local.allowed_dimensions[0], null)
   )
+
+  # Auto-pause is only accepted by Aurora when the minimum capacity is
+  # exactly 0, so the argument is omitted (null) in every other case rather
+  # than sent and ignored or rejected. Computed once here so the resource below
+  # stays declarative and the reasoning lives in one place.
+  auto_pause_seconds = var.min_capacity == 0 ? var.seconds_until_auto_pause : null
 }
 
 # Fail at plan time rather than at ingest time. A dimension the model cannot
@@ -257,6 +263,12 @@ resource "aws_rds_cluster" "rag_db" {
   serverlessv2_scaling_configuration {
     min_capacity = var.min_capacity
     max_capacity = var.max_capacity
+
+    # Omitted (null) unless min_capacity is 0. Aurora accepts
+    # SecondsUntilAutoPause only when MinCapacity is 0; sending it alongside a
+    # provisioned minimum is at best ignored, so the ternary keeps the argument
+    # out of the request entirely in that case. See local.auto_pause_seconds.
+    seconds_until_auto_pause = local.auto_pause_seconds
   }
 
   tags = merge(var.tags, { Name = "${var.project}-${var.environment}-rag-cluster" })
