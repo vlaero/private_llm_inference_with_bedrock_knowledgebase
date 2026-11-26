@@ -6,22 +6,25 @@ the plan.
 
 | Default on | Default off |
 |---|---|
-| `s3` (gateway), `ecr_api`, `ecr_dkr`, `ssm`, `ssmmessages`, `logs` | `dynamodb`, `ecs`, `ecs_agent`, `ec2`, `ec2messages`, `kms`, `secretsmanager`, `sts`, `monitoring`, `lambda`, `sagemaker_api`, `sagemaker_runtime`, `sagemaker_featurestore_runtime`, `sagemaker_studio`, `bedrock`, `bedrock_runtime`, `bedrock_agent`, `bedrock_agent_runtime`, `bedrock_mantle`, `bedrock_agentcore` |
+| `s3` (gateway), `ecr_api`, `ecr_dkr`, `ssm`, `ssmmessages`, `logs`, `bedrock_agent_runtime` | `dynamodb`, `ecs`, `ecs_agent`, `ec2`, `ec2messages`, `kms`, `secretsmanager`, `sts`, `monitoring`, `lambda`, `sagemaker_api`, `sagemaker_runtime`, `sagemaker_featurestore_runtime`, `sagemaker_studio`, `bedrock`, `bedrock_runtime`, `bedrock_agent`, `bedrock_mantle`, `bedrock_agentcore` |
 
-Four of the default-off entries are not published in `ap-southeast-4`, so
+Three of the default-off entries are not published in `ap-southeast-4`, so
 enabling them fails at apply: `sagemaker_featurestore_runtime`,
-`bedrock_agent`, `bedrock_agent_runtime`, `bedrock_agentcore`.
+`bedrock_agent`, `bedrock_agentcore`. `bedrock_agent_runtime` is also not
+published in `ap-southeast-4`, but it is default-on — so a deployment in that
+region must set `bedrock_agent_runtime = false` explicitly, not merely omit
+it. That returns `RetrieveAndGenerate` to the NAT gateway.
 
 `secretsmanager` is not needed for the pull-through cache: the ECR service
 resolves the credential, not the instance. Enable it only if instance-side code
 reads a secret directly.
 
-`bedrock_agent_runtime` is the endpoint the evaluation Lambda wants. It is not
-in `ap-southeast-4`, which is why the evaluate Lambda reaches
-`RetrieveAndGenerate` over the NAT gateway rather than an interface endpoint;
-once AWS publishes the service in your region, set
-`bedrock_agent_runtime = true` in `var.vpc_endpoints` and tighten the
-`sg_app` / endpoint-SG path — no code change is otherwise needed.
+`bedrock_agent_runtime` is the endpoint the evaluation Lambda uses to reach
+`RetrieveAndGenerate`. It is on by default because that call would otherwise
+be the one line of regular operation egressing through NAT, and it costs the
+same as the other interface endpoints — 3 AZs × $0.01/AZ-hour. Disabling it
+also disables that saving, which is a deliberate, supported configuration: the
+traffic falls back to NAT and no code change is needed.
 
 The variable is a `map(bool)`, so an environment override must be an HCL object
 expression in quotes:
@@ -31,7 +34,7 @@ export TF_VAR_vpc_endpoints='{ sts = true, kms = true, secretsmanager = true }'
 ~~~
 
 There is no "enable only these" mode — the map above yields those three *plus*
-the six defaults. Turning a default-on endpoint off means naming it explicitly
+the seven defaults. Turning a default-on endpoint off means naming it explicitly
 with `false`. Any tfvars file wins over `TF_VAR`, and the map is replaced
 wholesale rather than merged key by key. Old per-endpoint flags such as
 `TF_VAR_enable_ecr_endpoint` no longer exist and are ignored silently.
@@ -51,7 +54,7 @@ wholesale rather than merged key by key. Old per-endpoint flags such as
 | `one_nat_gateway_per_az` | false | One NAT per AZ; mutually exclusive with the above |
 | `external_nat_ip_ids` | [] | Reuse EIPs instead of the managed one |
 | `vpc_flow_logs_retention_in_days` | 30 | Flow log retention |
-| `vpc_endpoints` | {} | Endpoint overrides |
+| `vpc_endpoints` | {} | Endpoint overrides; see the catalogue above |
 | `llm_framework` | ollama | ollama or vllm; drives port and userdata |
 | `llm_model` | qwen2.5-coder:7b | Model pulled at startup |
 | `asg_desired_capacity` | 1 | Baseline capacity, read once |
@@ -63,19 +66,23 @@ wholesale rather than merged key by key. Old per-endpoint flags such as
 | `tensor_parallel_override` | none | Overrides autodetected tensor parallelism on the Neuron path |
 | `openclaw_temperature`, `openclaw_max_tokens` | 0.2, 2048 | OpenClaw generation settings |
 | `ami_name_filter`, `ami_architecture` | AL2023 6.18 arm64, arm64 | Base image |
-| `aurora_postgres_min_acus`, `aurora_postgres_max_acus` | 0.5, 2 | Serverless v2 bounds; validated |
+| `aurora_postgres_min_acus`, `aurora_postgres_max_acus` | 0.5, 2 | Serverless v2 bounds; `min = 0` enables auto-pause |
+| `aurora_postgres_seconds_until_auto_pause` | 300 | Idle timeout before scale-to-zero; only applied when `min_acus = 0` |
 | `aurora_postgres_engine_ver` | 18.6 | Region-specific; verify with describe-db-engine-versions |
 | `embedding_model_id` | amazon.titan-embed-text-v2:0 | Vector producer |
 | `aurora_postgres_vector_dimension` | null | Explicit width; null uses the model default |
 | `aurora_postgres_embedding_model_dimensions` | {} | Extra catalogue entries, merged |
 | `dns_name`, `zone_name` | null | Private zone record and zone |
-| `enable_documents_bucket_s3_trigger` | true | Fire the ingest pipeline on new PDFs |
+| `ingestion_prefix` | "" | S3 key prefix of the corpus. Governs both the EventBridge trigger and the data source's scope; empty means the whole bucket |
+| `enable_documents_bucket_s3_trigger` | true | Fire the ingest pipeline on new objects |
 | `rag_pipeline_batching_window_seconds` | 180 | SQS batching window before invoking the start Lambda |
 | `rag_pipeline_lambda_batch_size` | 100 | Maximum SQS batch size |
 | `rag_pipeline_name_prefix` | rag-pipeline | Name prefix for SQS, DLQ, Lambdas, state machine, log group |
+| `rag_pipeline_number_of_results` | 5 | Chunks `RetrieveAndGenerate` may ground each answer in |
+| `rag_pipeline_alarm_sns_topic_arns` | [] | Notification targets for the two pipeline alarms |
 | `evaluation_results_bucket_folder` | evaluation-results | Key prefix inside the results bucket |
-| `knowledge_base_evaluation_model_id` | (**no default**) | Foundation model or inference-profile ARN for RetrieveAndGenerate |
-| `golden_dataset_s3_uri` | (**no default**) | S3 URI of the JSONL golden dataset |
+| `knowledge_base_evaluation_model_id` | (**no default**) | Foundation model, inference-profile ID, or full ARN for RetrieveAndGenerate |
+| `golden_dataset_s3_uri` | (**no default**) | S3 URI of the JSONL golden dataset. Must lie outside `ingestion_prefix` when both live in the documents bucket |
 
 Registry variables: `dockerhub_ecr_repository_prefix` (docker-hub),
 `dockerhub_upstream_registry_url` (registry-1.docker.io),

@@ -28,7 +28,29 @@
 
 # a cloud denotes the IGW, and the operator is a person shape.
 
+#
 
+# The pipeline branch shows both the "started" path and the adoption path.
+
+# The adoption path is: StartIngestionJob returns ConflictException ->
+
+# the state machine invokes the discover-job Lambda, which paginates
+
+# ListIngestionJobs and returns the running job's id -> the state machine
+
+# polls that job instead. It exists because Bedrock permits one concurrent
+
+# ingestion job per data source.
+
+#
+
+# The evaluate Lambda reaches RetrieveAndGenerate through the interface
+
+# endpoint fleet (vpce), which is default-on for bedrock-agent-runtime. In a
+
+# region where that endpoint is not published the arrow terminates at the
+
+# NAT gateway instead.
 
 vars: {
 
@@ -40,11 +62,7 @@ vars: {
 
 }
 
-
-
 direction: down
-
-
 
 operator: "Operator or client" {
 
@@ -52,11 +70,7 @@ operator: "Operator or client" {
 
 }
 
-
-
 route53: "Route 53 private zone"
-
-
 
 vpc: "VPC" {
 
@@ -80,11 +94,7 @@ vpc: "VPC" {
 
 }
 
-
-
 ecr: "ECR pull-through cache"
-
-
 
 sm: "Secrets Manager - registry credentials" {
 
@@ -92,11 +102,7 @@ sm: "Secrets Manager - registry credentials" {
 
 }
 
-
-
 kb: "Bedrock Knowledge Base"
-
-
 
 docs: "S3 documents" {
 
@@ -104,15 +110,11 @@ docs: "S3 documents" {
 
 }
 
-
-
 results: "S3 evaluation results" {
 
   shape: cylinder
 
 }
-
-
 
 ud: "S3 userdata" {
 
@@ -120,23 +122,17 @@ ud: "S3 userdata" {
 
 }
 
-
-
 mc: "S3 model cache" {
 
   shape: cylinder
 
 }
 
-
-
 bk: "S3 state backup" {
 
   shape: cylinder
 
 }
-
-
 
 pipeline: "Ingest + evaluate pipeline" {
 
@@ -148,11 +144,11 @@ pipeline: "Ingest + evaluate pipeline" {
 
   sfn: "Step Functions ingest-evaluate"
 
+  disc_lambda: "discover-job Lambda"
+
   eval_lambda: "evaluate Lambda"
 
 }
-
-
 
 # Application tier
 
@@ -182,8 +178,6 @@ asg -> nat: "private egress"
 
 nat -> igw
 
-
-
 # Ingest + evaluate pipeline
 
 docs -> pipeline.sqs: "S3 event via EventBridge"
@@ -196,9 +190,12 @@ pipeline.start_lambda -> pipeline.sfn: "start_execution"
 
 pipeline.sfn -> kb: "StartIngestionJob / GetIngestionJob"
 
+pipeline.sfn -> pipeline.disc_lambda: "invoke on ConflictException"
+
+pipeline.disc_lambda -> kb: "ListIngestionJobs (paginated)"
+
 pipeline.sfn -> pipeline.eval_lambda: "InvokeFunction"
 
 pipeline.eval_lambda -> kb: "RetrieveAndGenerate"
 
 pipeline.eval_lambda -> results: "PutObject"
-

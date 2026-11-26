@@ -48,8 +48,12 @@ aurora_postgres_max_acus = 2.0
 dns_name  = "llm"
 zone_name = "example.com"
 
+# ap-southeast-4 does NOT publish bedrock-agent-runtime, and it is default-on.
+# Disabling it returns RetrieveAndGenerate to the NAT gateway.
+vpc_endpoints = { bedrock_agent_runtime = false }
+
 # Required by the RAG pipeline module; the .example file has fuller comments.
-knowledge_base_evaluation_model_id = "amazon.nova-lite-v1:0"
+knowledge_base_evaluation_model_id = "apac.amazon.nova-lite-v1:0"
 golden_dataset_s3_uri              = "s3://<documents-bucket>/golden/eval.jsonl"
 ~~~
 

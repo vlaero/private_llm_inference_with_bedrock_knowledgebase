@@ -24,6 +24,7 @@ flowchart TB
     DLQ["SQS dead-letter queue"]
     StartLambda["start-kb-pipeline Lambda"]
     SFN["Step Functions ingest-evaluate"]
+    DiscLambda["discover-job Lambda"]
     EvalLambda["evaluate Lambda"]
   end
 
@@ -46,6 +47,8 @@ flowchart TB
   SQS -->|"3 failed receives"| DLQ
   StartLambda -->|"start_execution"| SFN
   SFN -->|"StartIngestionJob / GetIngestionJob"| KB
+  SFN -->|"invoke on ConflictException"| DiscLambda
+  DiscLambda -->|"ListIngestionJobs (paginated)"| KB
   SFN -->|"InvokeFunction"| EvalLambda
-  EvalLambda -->|"RetrieveAndGenerate"| KB
+  EvalLambda -->|"RetrieveAndGenerate (via VPCE)"| KB
   EvalLambda -->|"PutObject"| Results
