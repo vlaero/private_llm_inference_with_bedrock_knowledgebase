@@ -27,3 +27,18 @@ output "sqs_queue_url" {
   description = "URL of the ingestion-events buffer queue, for replaying a batch or debugging."
   value       = aws_sqs_queue.ingestion_events.url
 }
+
+# The dead-letter queue's two identifiers are exported for the same reason as
+# the main queue's: inspecting or replaying a parked batch is an operator task
+# that should not require `tofu state show`. The URL is what
+# `aws sqs receive-message` and `aws sqs send-message` take, and the ARN is
+# what a redrive or an IAM statement would reference.
+output "sqs_dlq_arn" {
+  description = "ARN of the ingestion dead-letter queue. Messages land here after the start Lambda fails three times on a batch."
+  value       = aws_sqs_queue.ingestion_events_dlq.arn
+}
+
+output "sqs_dlq_url" {
+  description = "URL of the ingestion dead-letter queue, for `aws sqs receive-message` (inspect) and `aws sqs send-message` (replay after fixing the cause)."
+  value       = aws_sqs_queue.ingestion_events_dlq.url
+}

@@ -8,27 +8,36 @@
 | `rag_db_security_group_id`, `rag_cluster_endpoint`, `rag_master_secret_arn`, `rag_vector_dimension` | Aurora |
 | `knowledge_base_id`, `knowledge_base_data_source_id` | Bedrock |
 | `rag_pipeline_state_machine_arn` | Target for `aws stepfunctions start-execution` |
+| `evaluation_lambda_arn`, `evaluation_lambda_name` | Target for `aws lambda invoke` when re-evaluating; the name is also the CloudWatch log group suffix |
+| `rag_pipeline_dlq_url` | Target for `aws sqs receive-message` / `send-message` when inspecting or replaying a parked batch |
 | `documents_bucket_arn`, `documents_bucket_id` | Source corpus |
 | `evaluation_results_bucket_id`, `evaluation_results_bucket_arn` | Results store; `RESULTS_BUCKET` for `scripts/verify_ingestion.sh` |
 | `private_zone_id`, `private_zone_name`, `llm_fqdn` | DNS; `llm_fqdn` is computed, no record is created by the module |
 | `nat_eip`, `nat_eip_allocation_id` | Declared in `eip.tf`, not `outputs.tf` |
 
-The `rag_pipeline` module also exports `evaluation_lambda_arn`,
-`evaluation_lambda_name`, `start_pipeline_lambda_name`, `sqs_queue_arn` and
-`sqs_queue_url`; only `state_machine_arn` is re-exported at the root. For the
-rest, read from state:
+Every identifier an operator needs for day-to-day work is re-exported at the
+root. The `rag_pipeline` module additionally exports `start_pipeline_lambda_name`,
+`sqs_queue_arn`, `sqs_queue_url` and `sqs_dlq_arn`; those four are not
+re-exported, so read them from state:
 
 ~~~bash
-tofu state show module.rag_pipeline.aws_lambda_function.evaluate
-tofu state show module.rag_pipeline.aws_sqs_queue.ingestion_events_dlq
+tofu state show module.rag_pipeline.aws_lambda_function.start_pipeline
+tofu state show module.rag_pipeline.aws_sqs_queue.ingestion_events
 ~~~
 
-The evaluate Lambda's ARN is not exposed at the root, so direct invocation
-still reads it from state:
+The evaluate Lambda and the dead-letter queue both have root outputs, so
+neither needs state parsing:
 
 ~~~bash
-EVAL_ARN=$(tofu state show module.rag_pipeline.aws_lambda_function.evaluate \
-  | awk -F= '/^ *arn +/ {gsub(/[" ]/,"",$2); print $2; exit}')
+aws lambda invoke \
+  --function-name "$(tofu output -raw evaluation_lambda_name)" \
+  --payload '{"ingestion_job_id":"<job-id>"}' \
+  --cli-binary-format raw-in-base64-out \
+  /dev/stdout
+
+aws sqs get-queue-attributes \
+  --queue-url "$(tofu output -raw rag_pipeline_dlq_url)" \
+  --attribute-names ApproximateNumberOfMessages
 ~~~
 
 ## Security groups
@@ -57,4 +66,17 @@ EVAL_ARN=$(tofu state show module.rag_pipeline.aws_lambda_function.evaluate \
   `aws_region`.
 - The Aurora SG is not registered on the endpoint SG; Bedrock reaches the
   cluster AWS-side via the Data API.
-- No port 22 ingress exists anywhere. Use Session Manager.
+- No port 22 ingress exists anywhere, so instance shell access is via Session
+  Manager. That path needs three Systems Manager interface endpoints, and none
+  of them requires the NAT gateway:
+  - `ssm` and `ssmmessages` — the pair Session Manager itself requires.
+    **Both are default-on.**
+  - `logs` — records session output to CloudWatch instead of only streaming it
+    to the terminal. **Default-on.**
+  - `ec2messages` — carries the wider Systems Manager traffic (Run Command and
+    other agent operations) that Session Manager does not need. **Default-off**;
+    enable it with `vpc_endpoints = { ec2messages = true }` if you want those
+    features without NAT.
+  In a region where one of these is unpublished, disabling it puts that
+  traffic back on the NAT gateway rather than breaking Session Manager
+  outright.

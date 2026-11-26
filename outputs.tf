@@ -74,13 +74,30 @@ output "knowledge_base_data_source_id" {
 }
 
 # --- Ingest + evaluate pipeline ---
-# The state machine is created by the rag-pipeline module, so its ARN is an
-# output rather than an input. Expose it here so start-execution calls and
-# CloudWatch log navigation don't need `tofu state show`.
+# The state machine, the evaluate Lambda and the dead-letter queue are created
+# by the rag-pipeline module, so their identifiers are outputs rather than
+# inputs. Exposing them at the root is what makes `tofu output -raw ...`
+# sufficient for start-execution, lambda invoke and DLQ inspection, instead of
+# a `tofu state show` plus an awk parse.
 
 output "rag_pipeline_state_machine_arn" {
   description = "ARN of the ingest + evaluate Step Functions state machine. Start an execution against this to re-ingest and re-evaluate on demand."
   value       = module.rag_pipeline.state_machine_arn
+}
+
+output "evaluation_lambda_arn" {
+  description = "ARN of the evaluate Lambda. Use with `aws lambda invoke --function-name` to re-evaluate an existing ingestion job without triggering a new ingest."
+  value       = module.rag_pipeline.evaluation_lambda_arn
+}
+
+output "evaluation_lambda_name" {
+  description = "Name of the evaluate Lambda. Convenient for `aws lambda invoke --function-name` and for locating the function's CloudWatch log group, /aws/lambda/<name>."
+  value       = module.rag_pipeline.evaluation_lambda_name
+}
+
+output "rag_pipeline_dlq_url" {
+  description = "URL of the ingestion dead-letter queue. Messages arrive here when the start Lambda fails three times on a batch, meaning no execution was ever created for those uploads. Use with `aws sqs receive-message` to inspect and `aws sqs send-message` to replay after fixing the cause."
+  value       = module.rag_pipeline.sqs_dlq_url
 }
 
 # --- Private DNS ---

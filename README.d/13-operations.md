@@ -107,21 +107,26 @@ Reading `avg_token_overlap` and `exact_match_rate`:
 ## Re-evaluating
 
 The evaluation Lambda can be invoked directly against an existing ingestion
-job. Its ARN is a module output but is not re-exported at the root, so read it
-from state:
+job. Both its name and its ARN are root outputs, so no state parsing is needed:
 
 ~~~bash
-EVAL_ARN=$(tofu state show module.rag_pipeline.aws_lambda_function.evaluate \
-  | awk -F= '/^ *arn +/ {gsub(/[" ]/,"",$2); print $2; exit}')
+EVAL_NAME=$(tofu output -raw evaluation_lambda_name)
 
 aws lambda invoke \
-  --function-name "$EVAL_ARN" \
+  --function-name "$EVAL_NAME" \
   --payload "$(jq -n --arg kb "$(tofu output -raw knowledge_base_id)" \
                    '{knowledge_base_id:$kb, ingestion_job_id:"manual"}')" \
   --cli-binary-format raw-in-base64-out \
   response.json
 
 jq . response.json
+~~~
+
+The function's log group is `/aws/lambda/$EVAL_NAME`, so the same value covers
+tailing its output as well:
+
+~~~bash
+aws logs tail "/aws/lambda/$(tofu output -raw evaluation_lambda_name)" --follow
 ~~~
 
 In practice, easier than fighting `aws lambda invoke` quoting is to start a
@@ -131,15 +136,15 @@ the ASL supplies the same values to the Lambda's `Payload` block.
 ## Dead-letter queue
 
 Messages that the start Lambda fails to convert into a state-machine
-execution, three times in a row, park in
-`<name_prefix>-kb-ingestion-events-dlq` for 14 days. Those represent
-trigger-side failures (IAM drift, state-machine validation, unusually large
-batches) — a failure inside the state machine after it started is not
-represented here.
+execution, three times in a row, park in the ingestion dead-letter queue for
+14 days. Those represent trigger-side failures (IAM drift, state-machine
+validation, unusually large batches) — a failure inside the state machine
+after it started is not represented here.
+
+The queue URL is a root output, so inspecting it needs no state parsing:
 
 ~~~bash
-DLQ_URL=$(tofu state show module.rag_pipeline.aws_sqs_queue.ingestion_events_dlq \
-  | awk -F= '/^ *url +/ {gsub(/[" ]/,"",$2); print $2; exit}')
+DLQ_URL=$(tofu output -raw rag_pipeline_dlq_url)
 
 # Peek at up to 10 messages (does not delete them):
 aws sqs receive-message \
@@ -149,9 +154,25 @@ aws sqs receive-message \
   --message-attribute-names All
 ~~~
 
+The DLQ alarm (`<name_prefix>-kb-ingestion-dlq-not-empty`) fires on any
+non-zero depth, so a queue count is also a quick health check:
+
+~~~bash
+aws sqs get-queue-attributes \
+  --queue-url "$(tofu output -raw rag_pipeline_dlq_url)" \
+  --attribute-names ApproximateNumberOfMessages
+~~~
+
 There is no built-in replay path in SQS. After fixing the cause, send the
-body (`Messages[].Body` from the response above) back to the main queue with
-`aws sqs send-message`.
+body (`Messages[].Body` from the receive response) back to the main queue.
+The main queue's URL is not a root output, so read it from state:
+
+~~~bash
+MAIN_URL=$(tofu state show module.rag_pipeline.aws_sqs_queue.ingestion_events \
+  | awk -F= '/^ *url +/ {gsub(/[" ]/,"",$2); print $2; exit}')
+
+aws sqs send-message --queue-url "$MAIN_URL" --message-body '<body>'
+~~~
 
 ## Query the model endpoint
 
@@ -180,8 +201,9 @@ Neuron path is still vLLM so it is also 8000.
 | `Could not find private service` | An endpoint is enabled that is not published in the region; see the default-on/off table in `README.d/08-endpoints-and-inputs.md` |
 | `source_security_group_ids contains duplicates` | The same SG id is listed twice on the endpoint SG |
 | Instance cannot reach S3 or ECR | Its SG is missing from the endpoint SG sources, or the endpoint is off |
+| Session Manager cannot connect | `ssm` or `ssmmessages` disabled in `vpc_endpoints`, or no NAT to fall back on. `ec2messages` is only needed for the wider SSM feature set |
 | `Failed to download s3://... after 10 attempts` | Userdata bucket empty or unreachable; confirm the three `aws_s3_object` resources applied |
-| Second environment fails creating an ECR secret | Fixed secret names; use a separate account or region |
+| Pull-through rule or secret collides with another deployment | Same account and region sharing a prefix. Set distinct `*_ecr_repository_prefix` values |
 | Secret already scheduled for deletion | `secret_recovery_window_in_days` is non-zero; force-delete or wait |
 | Pull-through rule fails first, succeeds on retry | `depends_on` no longer lists the policy and secret version |
 | Vector-dimension mismatch on ingest | `vector_dimension` is below what the model emits; reset to null |
@@ -197,10 +219,10 @@ Neuron path is still vLLM so it is also 8000.
 | Evaluation JSON is never written | Check S3 permissions on the results prefix (`WriteEvaluationResults`) and whether the state machine completed on Step Functions, not on the Lambda's execution logs |
 | `avg_token_overlap` is 0.0 with `failed: 0` | The golden dataset had no answer field the handler recognised; see `ANSWER_FIELDS` in `modules/rag-pipeline/evaluate/handler.py` and the `lambda golden dataset` line in section 7 of the verify script |
 | Aggregate shows `total_questions: 0` | A schema mismatch on the golden dataset. The handler now raises rather than writing an empty report |
-| Messages accumulate in the DLQ | The start Lambda is failing on `start_execution`. Check IAM (`states:StartExecution`) and the state-machine definition |
+| Messages accumulate in the DLQ | The start Lambda is failing on `start_execution`. Check IAM (`states:StartExecution`) and the state-machine definition. Inspect with `aws sqs receive-message --queue-url "$(tofu output -raw rag_pipeline_dlq_url)"` |
 | Changing desired capacity does nothing | Expected; the ASG ignores it after creation |
 | Launch template change has no effect on running instances | Expected; userdata runs once per boot |
-| Cannot SSH | No port 22 ingress; use Session Manager |
+| Cannot SSH | No port 22 ingress; use Session Manager, whose endpoints are listed in `README.d/09-outputs-and-security.md` |
 | Fewer AZs than expected | `az_count` truncates `azs` |
 | Plan replaces the NAT EIP | `external_nat_ip_ids` toggled between empty and non-empty |
 | `private_db_subnets must contain at least 2 CIDRs` | Add a CIDR; disabling database subnets is not a valid workaround |
