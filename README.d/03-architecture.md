@@ -9,11 +9,22 @@ local VPC route on 5432. Bedrock never needs a route to the cluster: it writes
 vectors through the RDS Data API, which is AWS-side and independent of where the
 cluster lives.
 
-The five S3 buckets on the right of the diagram (userdata, model cache, state
-backup, documents, evaluation results) are reached over the S3 gateway
-endpoint, so they cost no NAT hop. Documents and evaluation results are
-touched by the pipeline Lambdas, which are also VPC-attached and therefore
-also reach S3 through the gateway endpoint.
+The S3 stores on the right of the diagram are all reached over the S3 gateway
+endpoint, so none of them costs a NAT hop. That includes the pipeline Lambdas'
+traffic: they are VPC-attached and reach S3 by the same route.
+
+Five of those stores are created by this stack — userdata, model cache, state
+backup, documents and evaluation results. The sixth, the golden dataset, is a
+data location rather than necessarily a managed resource: `golden_dataset_s3_uri`
+may point at a prefix of the documents bucket (outside `ingestion_prefix`, which
+the plan-time guard enforces) or at a bucket this stack does not manage at all.
+Either way the evaluate Lambda reads it through the gateway endpoint, and the
+`s3:GetObject` grant is scoped to the single object derived from that URI rather
+than to the bucket.
+
+The evaluate Lambda therefore has two S3 dependencies, not one: it reads the
+golden dataset before the first question and writes the report afterwards.
+Neither needs NAT.
 
 `bedrock-agent-runtime:RetrieveAndGenerate` is reached by the evaluate Lambda
 through the `bedrock_agent_runtime` interface endpoint, which is default-on.
@@ -64,7 +75,7 @@ S3 ObjectCreated (under ingestion_prefix)
               >240 polls -> IngestionTimedOut
               else -> WaitForIngestion
   -> Lambda "<name_prefix>-evaluate"
-  -> RetrieveAndGenerate per golden item -> PutObject results JSON
+  -> GetObject golden dataset -> RetrieveAndGenerate per item -> PutObject results JSON
 ~~~
 
 The knowledge base id, data source id, evaluation Lambda ARN, discovery

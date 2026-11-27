@@ -15,6 +15,10 @@ flowchart TB
   KB["Bedrock Knowledge Base"]
   Docs["S3 documents"]
   Results["S3 evaluation results"]
+  %% The golden dataset bucket is not necessarily created by this stack; see
+  %% README.d/03-architecture.md. It is drawn as a store either way because
+  %% the evaluate Lambda's read is identical.
+  Golden["S3 golden dataset"]
   UD["S3 userdata"]
   MC["S3 model cache"]
   BK["S3 state backup"]
@@ -50,5 +54,6 @@ flowchart TB
   SFN -->|"invoke on ConflictException"| DiscLambda
   DiscLambda -->|"ListIngestionJobs (paginated)"| KB
   SFN -->|"InvokeFunction"| EvalLambda
+  EvalLambda -->|"GetObject"| Golden
   EvalLambda -->|"RetrieveAndGenerate (via VPCE)"| KB
   EvalLambda -->|"PutObject"| Results
