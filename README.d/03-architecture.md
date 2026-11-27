@@ -21,6 +21,22 @@ That endpoint is published in ap-northeast-2 and **not** in ap-southeast-4;
 a deployment in a region where it is absent must disable it explicitly and
 accept NAT egress for that call.
 
+## Cost controls
+
+The stack is built so idle cost can be driven down without redesign:
+
+| Control | Behaviour |
+|---|---|
+| Aurora Serverless v2 | `min_acus = 0` enables auto-pause after `aurora_postgres_seconds_until_auto_pause` (default 300 s), subject to engine support in the region. |
+| Spot compute | The LLM ASG defaults to Spot (`use_spot = true`). On-demand is a single flag flip. |
+| Capacity bounds | ASG `min_size` / `max_size` stay small (0–2); desired capacity is ignored after create so scaling is operational, not a Terraform loop. |
+| VPC endpoints vs NAT | Default-on interface endpoints keep routine control-plane and `RetrieveAndGenerate` traffic off the NAT gateway. Disabling an unpublished endpoint (e.g. `bedrock_agent_runtime` in ap-southeast-4) is supported and documented; traffic falls back to NAT. |
+| Pipeline lifecycle | The ingest + evaluate module can be destroyed independently of the documents bucket. SQS, the DLQ, Lambdas, and the state machine leave with it. |
+| No always-on ALB | `sg_alb` exists for a future caller; nothing public is attached by default. |
+
+Documents and evaluation-result objects are the durable artefacts. Vectors are
+recomputable; the cluster is deliberately disposable (`skip_final_snapshot = true`).
+
 ## Ingest + evaluate pipeline
 
 ~~~

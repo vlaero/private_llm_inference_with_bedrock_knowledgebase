@@ -12,6 +12,55 @@ There is no public ingress to the application tier. Images arrive through an
 **ECR pull-through cache**, AWS service traffic goes over **VPC endpoints**, and
 the model endpoint is published in a **private Route 53 zone**.
 
+## Design goals
+
+This stack is deliberately narrower than a full “chat with your docs” demo. The
+goals that shaped the design are:
+
+- **Private by default.** No public ingress to the application tier. Access is
+  via a private Route 53 zone and Session Manager; there is no ALB attached.
+- **Air-gapped where the region allows.** Image pulls go through an ECR
+  pull-through cache, AWS API traffic prefers VPC endpoints, and the evaluation
+  path reaches Bedrock over an interface endpoint when the region publishes one.
+- **Production-style ingestion and evaluation.** Documents trigger a batched
+  pipeline that starts a Knowledge Base sync, waits for completion (or adopts a
+  concurrent job), then scores the result against a golden dataset. The pipeline
+  is event-driven, observable, and failure-aware.
+- **Cost-controllable and destroyable.** Aurora Serverless v2 can scale to zero,
+  compute is Spot-backed, and the ingest/evaluate path can be torn down
+  independently of the document corpus.
+- **Aligned with the skills a machine-learning engineer is expected to exercise**
+  on AWS: data preparation and ingestion, foundation-model usage, orchestration,
+  retrieval evaluation, and private networking — without requiring SageMaker.
+
+## What this demonstrates
+
+For a reader scanning the repository rather than operating it:
+
+- OpenTofu/Terraform modular design with plan-time validation, remote-friendly
+  outputs, and explicit destroy behaviour
+- Private VPC design: no public app ingress, Session Manager only, catalogue-driven
+  VPC endpoints, and clear fallback to NAT when an endpoint is unpublished
+- Amazon Bedrock Knowledge Bases on an Aurora PostgreSQL + pgvector backend,
+  including schema bootstrap, dimension constraints, and S3 data-source scope
+- Event-driven ingestion with SQS batching, dead-letter handling, and Step
+  Functions orchestration — including adoption of a concurrent Bedrock
+  ingestion job instead of failing on `ConflictException`
+- An evaluation path that loads a JSONL golden dataset, calls
+  `RetrieveAndGenerate`, writes timestamped results, and exposes aggregate
+  metrics suitable as a regression baseline
+- Operational tooling: root outputs for every day-to-day identifier, a
+  read-only verification script, and documented re-evaluate / DLQ replay paths
+
+## Status
+
+Networking, Knowledge Base, ingestion orchestration (including concurrent-job
+adoption), and results writing are operable as documented. The scoring
+function is deliberately minimal (token overlap + exact match) so the pipeline
+contract can stabilise before richer evaluation metrics are added. Regional
+endpoint availability is called out where it affects default behaviour
+(notably `bedrock-agent-runtime` in ap-southeast-4).
+
 ## What this deploys
 
 | Layer | Module | Notes |

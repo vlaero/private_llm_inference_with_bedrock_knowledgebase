@@ -45,6 +45,30 @@ aws sqs get-queue-attributes \
   --attribute-names ApproximateNumberOfMessages
 ~~~
 
+## Security and network isolation
+
+Short summary of the isolation model; detail lives in the security-group and
+endpoint sections.
+
+- **No public application ingress.** The ALB security group is exported but
+  unattached. Instance access is Session Manager only (no port 22).
+- **Private DNS only.** The model endpoint is published in a private Route 53
+  zone; there is no public record managed by this stack.
+- **Endpoint-first egress.** ECR, S3, Logs, SSM, and (where published)
+  `bedrock-agent-runtime` prefer VPC endpoints. NAT exists as a controlled
+  fallback, not the default path for those services. Today it is exercised
+  mainly during userdata/bootstrap work on the EC2 inference instances;
+  moving inference to Spot ECS or Bedrock would reduce that traffic further.
+- **Separation of corpus and vectors.** The documents bucket sits outside the
+  Aurora module so the corpus survives cluster rebuilds. Evaluation results use
+  a separate bucket.
+- **Golden dataset isolation.** Plan-time validation rejects a golden dataset
+  URI that falls inside the Knowledge Base ingestion scope, so reference
+  answers cannot be embedded and retrieved during scoring.
+- **Least-privilege pipeline IAM.** Step Functions and the evaluation Lambda
+  are scoped to the specific Knowledge Base, data source, golden object, and
+  results prefix rather than broad `s3:*` / `bedrock:*` grants.
+
 ## Security groups
 
 ~~~text

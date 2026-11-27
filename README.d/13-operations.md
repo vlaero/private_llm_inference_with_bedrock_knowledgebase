@@ -90,19 +90,28 @@ The bucket name comes from a root output:
 tofu output -raw evaluation_results_bucket_id
 ~~~
 
-Reading `avg_token_overlap` and `exact_match_rate`:
+Headline metrics are a **regression baseline**, not a quality score. See
+[What the evaluation actually measures](#what-the-evaluation-actually-measures)
+for how to read `exact_match_rate`, `avg_token_overlap`, citations, and
+missing reference answers.
 
-- `exact_match_rate` is effectively always 0. `RetrieveAndGenerate` is
-  non-deterministic and the reference string is a previously generated
-  answer, not a human transcription, so exact equality is unreachable.
-- `avg_token_overlap` is a **regression baseline**, not a correctness score.
-  Its value depends on model, corpus and retrieval width; a drop from the
-  current baseline is the signal worth acting on, not the absolute number.
-- `reference_answers_present: 0` with `failed: 0` means the pipeline ran but
-  there was nothing to compare against. Treat the two headline metrics as
-  unmeasured, not as a zero score.
-- `citation_count: 0` per item means the answer was not grounded, which is a
-  retrieval problem rather than a configuration one.
+### What the evaluation actually measures
+
+The current scorer is intentionally thin. It exists to prove the pipeline
+end-to-end and to give a **regression baseline**, not to claim answer quality.
+
+| Metric | How to read it |
+|---|---|
+| `exact_match_rate` | Effectively always near zero. `RetrieveAndGenerate` is non-deterministic and the reference string is a previously generated answer, not a human transcription. Do not treat a non-zero value as success. |
+| `avg_token_overlap` | A rough lexical overlap between reference and generated text. Useful only as a change detector against a previous run on the same corpus, model, and `number_of_results`. |
+| `citation_count` | Whether the model grounded the answer in retrieved passages. Zero citations on a factual question is a retrieval problem. |
+| `reference_answers_present` / `scored_without_reference` | Whether the golden file actually supplied answers the handler recognises. If references are missing, the headline metrics are unmeasured, not zero. |
+| `failed` vs `successful` | Per-question exceptions inside the Lambda (timeouts, throttling, malformed items). The run continues; failures are recorded on the item. |
+
+The orchestration (S3 → Step Functions → results object) is the stable contract.
+Richer metrics — LLM-as-judge, faithfulness, context precision, or a RAGAS-style
+suite — can replace the scoring function without changing the state machine or
+the results-bucket layout.
 
 ## Re-evaluating
 

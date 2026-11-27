@@ -1,6 +1,6 @@
 ## Repository layout
 
-~~text
+```text
 .
 ├── main.tf  variables.tf  outputs.tf  versions.tf
 ├── providers.tf            # AWS provider + default_tags
@@ -18,7 +18,7 @@
     │                       # private-dns-zone, vpc-endpoints-sg
     └── workloads/ec2-spot-llm-stack/
                             # asg-spot, security-groups
-~~
+```
 
 ## Prerequisites
 
