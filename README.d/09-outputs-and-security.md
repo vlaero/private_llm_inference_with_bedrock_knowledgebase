@@ -1,0 +1,111 @@
+## Outputs
+
+| Output | Description |
+|---|---|
+| `vpc_id`, `public_subnets`, `private_app_subnets`, `private_db_subnets` | Network identity |
+| `private_route_table_ids` | Gateway endpoint attach targets |
+| `alb_security_group_id`, `app_security_group_id`, `vpc_endpoint_security_group_id` | Security groups |
+| `rag_db_security_group_id`, `rag_cluster_endpoint`, `rag_master_secret_arn`, `rag_vector_dimension` | Aurora |
+| `knowledge_base_id`, `knowledge_base_data_source_id` | Bedrock |
+| `rag_pipeline_state_machine_arn` | Target for `aws stepfunctions start-execution` |
+| `evaluation_lambda_arn`, `evaluation_lambda_name` | Target for `aws lambda invoke` when re-evaluating; the name is also the CloudWatch log group suffix |
+| `rag_pipeline_queue_url` | Target for `aws sqs send-message` when replaying a parked batch |
+| `rag_pipeline_dlq_url` | Target for `aws sqs receive-message` when inspecting a parked batch |
+| `documents_bucket_arn`, `documents_bucket_id` | Source corpus |
+| `evaluation_results_bucket_id`, `evaluation_results_bucket_arn` | Results store; `RESULTS_BUCKET` for `scripts/verify_ingestion.sh` |
+| `private_zone_id`, `private_zone_name`, `llm_fqdn` | DNS; `llm_fqdn` is computed, no record is created by the module |
+| `nat_eip`, `nat_eip_allocation_id` | Declared in `eip.tf`, not `outputs.tf` |
+
+Every identifier an operator needs for day-to-day work is re-exported at the
+root, so no operational task in this document requires `tofu state show`. The
+`rag_pipeline` module additionally exports `start_pipeline_lambda_name` and
+`sqs_queue_arn`; those two are not re-exported, so read them from state:
+
+~~~bash
+tofu state show module.rag_pipeline.aws_lambda_function.start_pipeline
+tofu state show module.rag_pipeline.aws_sqs_queue.ingestion_events
+~~~
+
+The evaluate Lambda, the buffer queue and the dead-letter queue all have root
+outputs, so neither invocation nor queue inspection needs state parsing:
+
+~~~bash
+aws lambda invoke \
+  --function-name "$(tofu output -raw evaluation_lambda_name)" \
+  --payload '{"ingestion_job_id":"<job-id>"}' \
+  --cli-binary-format raw-in-base64-out \
+  /dev/stdout
+
+aws sqs get-queue-attributes \
+  --queue-url "$(tofu output -raw rag_pipeline_queue_url)" \
+  --attribute-names ApproximateNumberOfMessages
+
+aws sqs get-queue-attributes \
+  --queue-url "$(tofu output -raw rag_pipeline_dlq_url)" \
+  --attribute-names ApproximateNumberOfMessages
+~~~
+
+## Security and network isolation
+
+Short summary of the isolation model; detail lives in the security-group and
+endpoint sections.
+
+- **No public application ingress.** The ALB security group is exported but
+  unattached. Instance access is Session Manager only (no port 22).
+- **Private DNS only.** The model endpoint is published in a private Route 53
+  zone; there is no public record managed by this stack.
+- **Endpoint-first egress.** ECR, S3, Logs, SSM, and (where published)
+  `bedrock-agent-runtime` prefer VPC endpoints. NAT exists as a controlled
+  fallback, not the default path for those services. Today it is exercised
+  mainly during userdata/bootstrap work on the EC2 inference instances;
+  moving inference to Spot ECS or Bedrock would reduce that traffic further.
+- **Separation of corpus and vectors.** The documents bucket sits outside the
+  Aurora module so the corpus survives cluster rebuilds. Evaluation results use
+  a separate bucket.
+- **Golden dataset isolation.** Plan-time validation rejects a golden dataset
+  URI that falls inside the Knowledge Base ingestion scope, so reference
+  answers cannot be embedded and retrieved during scoring.
+- **Least-privilege pipeline IAM.** Step Functions and the evaluation Lambda
+  are scoped to the specific Knowledge Base, data source, golden object, and
+  results prefix rather than broad `s3:*` / `bedrock:*` grants.
+
+## Security groups
+
+~~~text
+0.0.0.0/0 --llm_port--> sg_alb --llm_port--> sg_app --> ASG
+                                                |
+                                                +-> Aurora 5432 (RAG SG source rule)
+                                                +-> endpoints 443 (endpoint SG source rule)
+                                                +-> NAT (fallback when an endpoint is off)
+~~~
+
+- `sg_alb` allows `0.0.0.0/0` on `llm_port` and is attached to nothing. It
+  exists so a caller adding an ALB inherits a working rule set; until something
+  is attached, no public ingress exists.
+- `sg_app` has exactly one ingress rule, sourced from `sg_alb`. No CIDR
+  ingress.
+- `sg_app` must be listed in `source_security_group_ids` on the endpoint SG. A
+  new workload added without that entry has its endpoint traffic silently
+  dropped.
+- The evaluation Lambda also attaches to `sg_app`. Its outbound traffic to S3,
+  CloudWatch Logs and `bedrock-agent-runtime:RetrieveAndGenerate` goes through
+  interface and gateway endpoints, all of which are default-on. NAT is only
+  exercised when an endpoint is explicitly disabled, or when a future endpoint
+  is added and the corresponding AWS service is not yet published in
+  `aws_region`.
+- The Aurora SG is not registered on the endpoint SG; Bedrock reaches the
+  cluster AWS-side via the Data API.
+- No port 22 ingress exists anywhere, so instance shell access is via Session
+  Manager. That path needs three Systems Manager interface endpoints, and none
+  of them requires the NAT gateway:
+  - `ssm` and `ssmmessages` — the pair Session Manager itself requires.
+    **Both are default-on.**
+  - `logs` — records session output to CloudWatch instead of only streaming it
+    to the terminal. **Default-on.**
+  - `ec2messages` — carries the wider Systems Manager traffic (Run Command and
+    other agent operations) that Session Manager does not need. **Default-off**;
+    enable it with `vpc_endpoints = { ec2messages = true }` if you want those
+    features without NAT.
+  In a region where one of these is unpublished, disabling it puts that
+  traffic back on the NAT gateway rather than breaking Session Manager
+  outright.

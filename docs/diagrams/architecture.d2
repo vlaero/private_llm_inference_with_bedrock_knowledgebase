@@ -1,0 +1,150 @@
+# D2 companion to README.d/02-architecture.mmd.
+#
+# This is NOT consumed by README.build.sh. GitHub, GitLab, the VS Code
+# preview and most Markdown viewers render mermaid fences natively but do
+# not render D2, so the README keeps the Mermaid version and this file is
+# for contexts where D2 is available: a docs site, a PDF, a slide deck, or a
+# rendered SVG committed back into the README.
+#
+# Render with ./render.sh, or directly:
+#
+#   d2 --layout=elk architecture.d2 architecture.svg
+#
+# Differences from the Mermaid version are cosmetic only: the same nodes,
+# the same edges, the same directions. Cylinders carry the store semantics,
+# a cloud denotes the IGW, and the operator is a person shape.
+#
+# The pipeline branch shows the two ways an execution can reach the polling
+# loop. Either it started the ingestion job itself, or it collided with one
+# already running:
+#
+#   StartIngestionJob -> ConflictException
+#     -> the state machine invokes the discover-job Lambda, which paginates
+#        ListIngestionJobs and returns the id of the job holding the lock
+#     -> the state machine polls that job instead of starting its own
+#     -> if no lock holder is visible, the job that caused the conflict has
+#        already finished, so the start is re-attempted (bounded to three
+#        cycles) rather than waiting for a job that will never appear
+#
+# It exists because Bedrock permits one concurrent ingestion job per data
+# source, and every ingestion job re-syncs the whole data source regardless
+# of what triggered it -- so adopting the running job is doing equivalent
+# work, not skipping any.
+#
+# The evaluate Lambda has TWO S3 dependencies, not one, which is why it has
+# two outgoing arrows into the store column:
+#
+#   GetObject     reads the golden dataset before the first question runs
+#   PutObject     writes the report afterwards
+#
+# The results bucket is created by this stack. The golden dataset's bucket
+# may not be: var.golden_dataset_s3_uri may point at a separate bucket, or
+# at a prefix of the documents bucket outside ingestion_prefix. Either way
+# the read is served by the same S3 gateway endpoint, so it costs no NAT
+# hop, and the s3:GetObject grant is scoped to the single object derived
+# from that URI (local.golden_dataset_arn) rather than to the bucket.
+#
+# The evaluate Lambda reaches RetrieveAndGenerate over the interface endpoint
+# fleet (vpce), which is default-on for bedrock-agent-runtime. In a region
+# where that endpoint is not published the call falls back to the NAT gateway
+# instead; the edge below is drawn to the knowledge base because the endpoint
+# is a transport detail, not a hop the reader needs to trace.
+#
+# Written one statement per line. Blank lines between every line are valid D2
+# but make the source hard to read and produce noisy diffs, so they are
+# avoided here.
+
+vars: {
+  d2-config: {
+    layout-engine: elk
+  }
+}
+
+direction: down
+
+operator: "Operator or client" {
+  shape: person
+}
+
+route53: "Route 53 private zone"
+
+vpc: "VPC" {
+  igw: "Internet Gateway" {
+    shape: cloud
+  }
+  nat: "NAT Gateway on persistent EIP"
+  asg: "Spot ASG - vLLM or Ollama"
+  vpce: "Interface VPC endpoints"
+  aurora: "Aurora PostgreSQL Serverless v2 - pgvector" {
+    shape: cylinder
+  }
+}
+
+ecr: "ECR pull-through cache"
+
+sm: "Secrets Manager - registry credentials" {
+  shape: cylinder
+}
+
+kb: "Bedrock Knowledge Base"
+
+docs: "S3 documents" {
+  shape: cylinder
+}
+
+results: "S3 evaluation results" {
+  shape: cylinder
+}
+
+golden: "S3 golden dataset" {
+  shape: cylinder
+}
+
+ud: "S3 userdata" {
+  shape: cylinder
+}
+
+mc: "S3 model cache" {
+  shape: cylinder
+}
+
+bk: "S3 state backup" {
+  shape: cylinder
+}
+
+pipeline: "Ingest + evaluate pipeline" {
+  sqs: "SQS ingestion-events queue"
+  dlq: "SQS dead-letter queue"
+  start_lambda: "start-kb-pipeline Lambda"
+  sfn: "Step Functions ingest-evaluate"
+  disc_lambda: "discover-job Lambda"
+  eval_lambda: "evaluate Lambda"
+}
+
+# Application tier
+operator -> route53: "resolve FQDN"
+route53 -> asg: "A record"
+asg -> vpce: "image pull 443"
+vpce -> ecr
+ecr -> sm: "GetSecretValue"
+asg -> aurora: "TCP 5432"
+kb -> aurora: "vectors via Data API"
+kb -> docs: "read documents"
+asg -> ud: "boot script"
+asg -> mc: "model weights"
+asg -> bk: "instance state"
+asg -> nat: "private egress"
+nat -> igw
+
+# Ingest + evaluate pipeline
+docs -> pipeline.sqs: "S3 event via EventBridge"
+pipeline.sqs -> pipeline.start_lambda: "batch"
+pipeline.sqs -> pipeline.dlq: "3 failed receives"
+pipeline.start_lambda -> pipeline.sfn: "start_execution"
+pipeline.sfn -> kb: "StartIngestionJob / GetIngestionJob"
+pipeline.sfn -> pipeline.disc_lambda: "invoke on ConflictException"
+pipeline.disc_lambda -> kb: "ListIngestionJobs (paginated)"
+pipeline.sfn -> pipeline.eval_lambda: "InvokeFunction"
+pipeline.eval_lambda -> golden: "GetObject"
+pipeline.eval_lambda -> kb: "RetrieveAndGenerate (via VPCE)"
+pipeline.eval_lambda -> results: "PutObject"

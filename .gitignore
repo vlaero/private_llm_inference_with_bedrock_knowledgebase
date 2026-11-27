@@ -1,0 +1,60 @@
+# Aider session files
+.aider*
+
+# --- Terraform / OpenTofu ---
+
+# Provider and module cache. Rebuilt by `tofu init`; never commit.
+.terraform/
+.terraform.tfstate.lock.info
+
+# State files. State contains the full resource graph and sometimes secret
+# values (RDS master passwords when manage_master_user_password = false, for
+# example). It belongs in remote state (S3 + DynamoDB or equivalent), not in
+# git. Every consumer of this repo must configure a backend before
+# `tofu init`.
+*.tfstate
+*.tfstate.*
+
+# Plan files. A plan pins resource attribute values from the moment it was
+# created and is not reproducible across machines; regenerate rather than
+# commit.
+*.tfplan
+
+# Crash logs. Local debugging artefacts.
+crash.log
+crash.*.log
+
+# CLI config files, sometimes placed inside the repo to pin per-project
+# provider credentials. These are per-user and must never be shared.
+.terraformrc
+terraform.rc
+
+# Override files. OpenTofu reads these in place of the real config, so
+# committing one silently rewrites behaviour for everyone who clones the
+# repo.
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# --- Local variable values ---
+#
+# terraform.tfvars holds the Docker Hub and GitHub PATs from
+# terraform.tfvars.example. Its committed counterpart ends in .example, so
+# it is NOT matched by the pattern below and stays tracked.
+terraform.tfvars
+terraform.tfvars.json
+*.auto.tfvars
+*.auto.tfvars.json
+
+# --- Build artefacts from data "archive_file" ---
+#
+# modules/rag-pipeline/main.tf zips both Lambda sources at plan time and
+# writes the output here. A committed zip drifts from reviewed source; the
+# hash in source_code_hash detects the drift only after a plan, which is
+# too late.
+modules/rag-pipeline/start_pipeline.zip
+modules/rag-pipeline/evaluate.zip
+
+# --- OS noise ---
+.DS_Store

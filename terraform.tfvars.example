@@ -1,0 +1,242 @@
+# terraform.tfvars.example
+#
+# Copy this file to terraform.tfvars and replace every REPLACE_WITH_*
+# placeholder. OpenTofu reads terraform.tfvars automatically when it sits next
+# to this module, so no -var-file flag is needed.
+#
+# Do not commit the real terraform.tfvars: it contains secrets (the GitHub and
+# Docker Hub PATs). Commit only this .example. The .gitignore in this repo
+# already excludes terraform.tfvars and keeps this file tracked.
+#
+# Alternatively, supply any value via an environment variable of the form
+# TF_VAR_<name>, e.g. export TF_VAR_dockerhub_password="dckr_pat_...".
+# Environment variables are the LOWEST-precedence source: any terraform.tfvars
+# entry wins over the matching TF_VAR_ variable.
+
+# =============================================================================
+# REQUIRED — no default exists in variables.tf
+#
+# `tofu plan` fails with "No value for required variable" for each of the six
+# entries below until a value is supplied. Every other variable in
+# variables.tf has a default and can be omitted from this file.
+# =============================================================================
+
+# --- ECR pull-through cache credentials --------------------------------------
+# Used by modules/ecr_pull_through to authenticate against Docker Hub and
+# GitHub Container Registry. The values are stored in Secrets Manager; the
+# ECR service is granted read access through a resource policy attached to
+# each secret.
+
+# Docker Hub: create a Personal Access Token at
+#   https://hub.docker.com/settings/security
+# A read-only token is sufficient — the cache pulls, it never pushes.
+dockerhub_username = "REPLACE_WITH_DOCKERHUB_USERNAME"
+dockerhub_password = "REPLACE_WITH_DOCKERHUB_PAT"
+
+# GitHub: create a Personal Access Token at
+#   https://github.com/settings/tokens
+# Requires at least the `read:packages` scope for GHCR.
+github_username = "REPLACE_WITH_GITHUB_USERNAME"
+github_password = "REPLACE_WITH_GITHUB_PAT"
+
+# --- Bedrock evaluation model ------------------------------------------------
+# Model used by the evaluation Lambda's RetrieveAndGenerate call.
+# modules/rag-pipeline resolves three forms, all of which the IAM policy
+# already covers:
+#
+#   1. Bare foundation-model ID. Expanded to
+#      arn:aws:bedrock:<region>::foundation-model/<id>:
+#          knowledge_base_evaluation_model_id = "amazon.titan-text-express-v1"
+#
+#   2. Cross-region inference-profile ID, prefixed us./eu./apac./us-gov.
+#      Expanded to
+#      arn:aws:bedrock:<region>:<account>:inference-profile/<id>:
+#          knowledge_base_evaluation_model_id = "apac.amazon.nova-lite-v1:0"
+#
+#   3. Full ARN, passed through unchanged. Use this for an application
+#      inference profile, whose ID does not carry the geographic prefix:
+#          knowledge_base_evaluation_model_id = "arn:aws:bedrock:ap-southeast-4:123456789012:inference-profile/<app-profile-id>"
+#
+# Form 2 is required whenever the model cannot be invoked with on-demand
+# throughput. Nova models in ap-northeast-2 are an example; form 1 produces
+# "Invocation of model ID ... with on-demand throughput isn't supported".
+# Per-item failures do not fail the execution, so a wrong form shows up as
+# aggregate.failed in the report rather than as a failed Step Functions run.
+#
+# To list the profiles your account can use:
+#   aws bedrock list-inference-profiles --region ap-southeast-4
+knowledge_base_evaluation_model_id = "apac.amazon.nova-lite-v1:0"
+
+# --- Golden evaluation dataset ----------------------------------------------
+# S3 URI of the JSONL file the evaluation Lambda reads.
+#
+# Each line is a JSON object. The handler accepts several common field names
+# because datasets come from different conventions:
+#
+#   question: "question" | "query" | "question_text" | "user_query" |
+#             "user_input" | "input" | "prompt"
+#   answer:   "answer" | "expected_answer" | "answer_text" | "reference" |
+#             "ground_truth" | "expected" | "output" | "response"
+#
+# A row in the RAGAS shape ({"id","user_input","response","retrieved_contexts"})
+# works unchanged; "response" there is a previously generated answer, so the
+# resulting avg_token_overlap is a regression baseline rather than a
+# correctness oracle. See modules/rag-pipeline/evaluate/handler.py for the
+# exact handling and the interpretation note.
+#
+# The URI must be s3://<bucket>/<key> — note the slash after the bucket. The
+# rag-pipeline module derives the object ARN from this string and grants
+# s3:GetObject on that object only, so a typo here will plan successfully but
+# fail at runtime with AccessDenied on the correctly-named bucket.
+#
+# IMPORTANT: if this URI points into the documents bucket, it must lie OUTSIDE
+# var.ingestion_prefix. inclusion_prefixes on the data source is an allow-list
+# with no deny form, so a dataset under the corpus prefix would be embedded
+# and become retrievable — turning the evaluation into a self-fulfilling
+# benchmark. validate_golden_dataset_separation fails the plan for that
+# combination.
+#
+# Typically held in a separate bucket. Its name is exposed as
+# module.documents_bucket.bucket_id but is not re-exported at the root for the
+# golden bucket — any bucket the evaluation role can be granted read access to
+# works.
+golden_dataset_s3_uri = "s3://REPLACE_WITH_GOLDEN_BUCKET/golden/eval.jsonl"
+
+# =============================================================================
+# STRONGLY RECOMMENDED — defaults exist, but you almost certainly want these
+#
+# Everything below is commented out to keep the example minimal. Uncomment and
+# adjust as needed. The default that applies when the line stays commented is
+# stated for each entry.
+# =============================================================================
+
+# --- AWS region --------------------------------------------------------------
+# Default: "ap-southeast-4".
+#
+# All resource names, ARNs, VPC endpoints and the private hosted zone are
+# scoped to this region. Verify the model and the Aurora engine version below
+# are available here before applying.
+# aws_region = "ap-southeast-4"
+
+# --- Private DNS -------------------------------------------------------------
+# Default: both null.
+#
+# module.dns creates a Route 53 private hosted zone. With zone_name = null the
+# LLM instance A record cannot be created and the endpoint is only reachable
+# by IP. Supply both to bring up the private zone and record.
+#
+# The dns_name becomes the A record's host label, e.g. "llm" resolves to
+# "llm.<zone_name>" from inside the VPC.
+# zone_name = "internal.example.com"
+# dns_name  = "llm"
+
+# --- VPC endpoint overrides --------------------------------------------------
+# Default: {} — only the default-on set is created (s3, ecr_api, ecr_dkr, ssm,
+# ssmmessages, logs, bedrock_agent_runtime).
+#
+# Set keys here to enable extra endpoints on top of the defaults, or to false
+# to disable a default one. The full key list is the catalogue in
+# modules/vpc-endpoints/main.tf.
+#
+# bedrock-agent-runtime is published in ap-northeast-2 and NOT in
+# ap-southeast-4; it is default-on, so a deployment there must disable it
+# explicitly (not merely omit it) or the apply fails on an endpoint AWS does
+# not offer:
+#
+# vpc_endpoints = { bedrock_agent_runtime = false }
+#
+# Other examples:
+# vpc_endpoints = {
+#   sts            = true
+#   kms            = true
+#   secretsmanager = true
+# }
+
+# --- Corpus prefix -----------------------------------------------------------
+# Default: "" — the whole documents bucket.
+#
+# One value governs two things: the EventBridge trigger prefix and the
+# knowledge base data source's inclusion scope. Keep them in step by keeping
+# them one variable. If you set this, use a trailing slash ("documents/") — a
+# bare "documents" also matches "documents-archive/".
+#
+# Adopting a prefix on a populated bucket is a one-time migration: relocate the
+# objects, then re-ingest. The next job reports the old URIs as deleted and the
+# new ones as new, which is a clean re-embed rather than a duplicate.
+# ingestion_prefix = "documents/"
+
+# --- Aurora PostgreSQL engine version ---------------------------------------
+# Default: "18.6".
+#
+# Engine versions are region-specific and not every minor release is available
+# everywhere. Verify before applying:
+#   aws rds describe-db-engine-versions \
+#       --engine aurora-postgresql --region ap-southeast-4 \
+#       --query 'DBEngineVersions[?Status==`available`].EngineVersion'
+# aurora_postgres_engine_ver = "18.6"
+
+# --- Aurora capacity ---------------------------------------------------------
+# Default: min 0.5, max 2.
+#
+# Setting min_acus = 0 enables auto-pause — the cluster scales to zero after
+# the idle window and stops billing for compute. That is the largest single
+# saving in an idle profile. Two caveats: the first query after a pause waits
+# tens of seconds for the cluster to come back, and the engine must support
+# scale-to-zero (acceptance at apply is not proof; check the cluster state
+# after ~10 minutes idle).
+#
+# aurora_postgres_min_acus                   = 0
+# aurora_postgres_seconds_until_auto_pause   = 300   # 5 min, AWS minimum
+# aurora_postgres_max_acus                   = 2
+
+# --- Embedding model ---------------------------------------------------------
+# Default: "amazon.titan-embed-text-v2:0".
+#
+# The width of bedrock_integration.bedrock_kb.vector is derived from this
+# model's default dimension (1024 for Titan v2). Changing this on a populated
+# cluster requires a manual migration: pgvector has no cast between vector
+# dimensions, and the schema step deliberately fails loudly rather than
+# silently keeping the old width in place.
+# embedding_model_id = "amazon.titan-embed-text-v2:0"
+
+# --- LLM workload ------------------------------------------------------------
+# llm_framework drives the port exposed by the security groups and applied to
+# the ALB target group: ollama -> 11434, vllm -> 8000.
+#
+# llm_framework = "ollama"
+# llm_model     = "qwen2.5-coder:7b"
+#
+# asg_desired_capacity = 1
+# use_spot             = true
+# asg_instance_types   = ["c8g.xlarge", "c6g.xlarge", "m6g.xlarge"]
+#
+# OpenClaw response tuning (applied to the served model):
+# openclaw_temperature = 0.2
+# openclaw_max_tokens  = 2048
+#
+# vLLM-specific (ignored when llm_framework = "ollama"):
+# vllm_quantization   = ""
+# vllm_dtype          = "float16"
+# vllm_kv_cache_dtype = "auto"
+# vllm_enforce_eager  = false
+
+# --- RAG pipeline knobs ------------------------------------------------------
+# enable_documents_bucket_s3_trigger   = true
+# rag_pipeline_name_prefix             = "rag-pipeline"
+# rag_pipeline_batching_window_seconds = 180
+# rag_pipeline_lambda_batch_size       = 100
+#
+# Chunks RetrieveAndGenerate may ground each answer in. Recorded in every
+# report's metadata because changing it moves the citation_count and
+# avg_token_overlap baselines.
+# rag_pipeline_number_of_results = 5
+#
+# SNS topics notified when a pipeline execution fails or the ingestion DLQ is
+# non-empty. Empty still creates both alarms; nothing is notified until a
+# topic is supplied. Any topic must permit cloudwatch.amazonaws.com to
+# sns:Publish.
+# rag_pipeline_alarm_sns_topic_arns = []
+#
+# The key prefix for evaluation results. Should match the folder object
+# created in the results bucket by modules/platform/evaluation-results-bucket.
+# evaluation_results_bucket_folder = "evaluation-results"

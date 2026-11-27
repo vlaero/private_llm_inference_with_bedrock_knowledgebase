@@ -1,0 +1,20 @@
+sequenceDiagram
+    autonumber
+    participant LT as Launch template
+    participant Boot as Instance boot
+    participant S3 as S3 userdata bucket
+    participant Work as Workload script
+    participant ECR as ECR pull-through cache
+    participant DB as Aurora pgvector
+    participant DNS as Route 53 private zone
+
+    LT->>Boot: user_data is bootstrap-userdata.sh
+    Note over Boot: templated with bucket, key and region only
+    Boot->>S3: aws s3 cp with retry, up to 10 attempts
+    S3-->>Boot: userdata.sh or userdata-vllm.sh or userdata-vllm-neuron.sh
+    Boot->>Work: chmod +x then exec
+    Note over Work: every other value was baked in at upload
+    Work->>ECR: pull container image
+    ECR-->>Work: cached layers
+    Work->>DB: connect on 5432
+    Work->>DNS: upsert A record for fqdn

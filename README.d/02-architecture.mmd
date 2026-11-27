@@ -1,0 +1,59 @@
+flowchart TB
+  Op["Operator or client"]
+  R53["Route 53 private zone"]
+
+  subgraph VPC["VPC"]
+    IGW["Internet Gateway"]
+    NAT["NAT Gateway on persistent EIP"]
+    ASG["Spot ASG - vLLM or Ollama"]
+    VPCE["Interface VPC endpoints"]
+    Aurora["Aurora PostgreSQL Serverless v2 - pgvector"]
+  end
+
+  ECR["ECR pull-through cache"]
+  SM["Secrets Manager - registry credentials"]
+  KB["Bedrock Knowledge Base"]
+  Docs["S3 documents"]
+  Results["S3 evaluation results"]
+  %% The golden dataset bucket is not necessarily created by this stack; see
+  %% README.d/03-architecture.md. It is drawn as a store either way because
+  %% the evaluate Lambda's read is identical.
+  Golden["S3 golden dataset"]
+  UD["S3 userdata"]
+  MC["S3 model cache"]
+  BK["S3 state backup"]
+
+  subgraph Pipeline["Ingest + evaluate pipeline"]
+    SQS["SQS ingestion-events queue"]
+    DLQ["SQS dead-letter queue"]
+    StartLambda["start-kb-pipeline Lambda"]
+    SFN["Step Functions ingest-evaluate"]
+    DiscLambda["discover-job Lambda"]
+    EvalLambda["evaluate Lambda"]
+  end
+
+  Op -->|"resolve FQDN"| R53
+  R53 -->|"A record"| ASG
+  ASG -->|"image pull 443"| VPCE
+  VPCE --> ECR
+  ECR -->|"GetSecretValue"| SM
+  ASG -->|"TCP 5432"| Aurora
+  KB -->|"vectors via Data API"| Aurora
+  KB -->|"read documents"| Docs
+  ASG -->|"boot script"| UD
+  ASG -->|"model weights"| MC
+  ASG -->|"instance state"| BK
+  ASG -->|"private egress"| NAT
+  NAT --> IGW
+
+  Docs -->|"S3 event via EventBridge"| SQS
+  SQS -->|"batch"| StartLambda
+  SQS -->|"3 failed receives"| DLQ
+  StartLambda -->|"start_execution"| SFN
+  SFN -->|"StartIngestionJob / GetIngestionJob"| KB
+  SFN -->|"invoke on ConflictException"| DiscLambda
+  DiscLambda -->|"ListIngestionJobs (paginated)"| KB
+  SFN -->|"InvokeFunction"| EvalLambda
+  EvalLambda -->|"GetObject"| Golden
+  EvalLambda -->|"RetrieveAndGenerate (via VPCE)"| KB
+  EvalLambda -->|"PutObject"| Results
