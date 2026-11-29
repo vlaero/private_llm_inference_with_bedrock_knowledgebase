@@ -175,6 +175,29 @@ locals {
       default_enabled = false
     }
 
+    # --- Default-off endpoints (streaming / data delivery) ---
+
+    # Kinesis Data Firehose delivery streams.
+    #
+    # Default-off: nothing in this stack writes to Firehose today, so the
+    # endpoint exists for a future consumer (for example an export of
+    # evaluation results, or delivery of invocation logs to a data lake)
+    # rather than for current traffic. Enabling it is a one-key override:
+    #
+    #   vpc_endpoints = { kinesis_firehose = true }
+    #
+    # The name matches the AWS service name kinesis-firehose, which the
+    # upstream module expands to
+    # com.amazonaws.<region>.kinesis-firehose. Availability is per-region;
+    # verify with describe-vpc-endpoint-services before enabling if the
+    # deployment region is unusual.
+    kinesis_firehose = {
+      service         = "kinesis-firehose"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = false
+    }
+
     # --- SageMaker ---
 
     sagemaker_api = {

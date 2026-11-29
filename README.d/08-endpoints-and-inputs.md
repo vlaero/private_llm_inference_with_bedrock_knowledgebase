@@ -6,7 +6,7 @@ the plan.
 
 | Default on | Default off |
 |---|---|
-| `s3` (gateway), `ecr_api`, `ecr_dkr`, `ssm`, `ssmmessages`, `logs`, `bedrock_agent_runtime` | `dynamodb`, `ecs`, `ecs_agent`, `ec2`, `ec2messages`, `kms`, `secretsmanager`, `sts`, `monitoring`, `lambda`, `sagemaker_api`, `sagemaker_runtime`, `sagemaker_featurestore_runtime`, `sagemaker_studio`, `bedrock`, `bedrock_runtime`, `bedrock_agent`, `bedrock_mantle`, `bedrock_agentcore` |
+| `s3` (gateway), `ecr_api`, `ecr_dkr`, `ssm`, `ssmmessages`, `logs`, `bedrock_agent_runtime` | `dynamodb`, `ecs`, `ecs_agent`, `ec2`, `ec2messages`, `kms`, `secretsmanager`, `sts`, `monitoring`, `lambda`, `kinesis_firehose`, `sagemaker_api`, `sagemaker_runtime`, `sagemaker_featurestore_runtime`, `sagemaker_studio`, `bedrock`, `bedrock_runtime`, `bedrock_agent`, `bedrock_mantle`, `bedrock_agentcore` |
 
 Three of the default-off entries are not published in `ap-southeast-4`, so
 enabling them fails at apply: `sagemaker_featurestore_runtime`,
@@ -25,6 +25,14 @@ be the one line of regular operation egressing through NAT, and it costs the
 same as the other interface endpoints — 3 AZs × $0.01/AZ-hour. Disabling it
 also disables that saving, which is a deliberate, supported configuration: the
 traffic falls back to NAT and no code change is needed.
+
+`kinesis_firehose` is offered for a future consumer that delivers data to a
+Kinesis Data Firehose stream — an export of evaluation results, for example.
+Nothing in this stack writes to Firehose today, so it stays default-off; turn
+it on with `vpc_endpoints = { kinesis_firehose = true }` when something does.
+As with every interface endpoint it shares the endpoint SG, so a caller whose
+security group is not registered there will see its traffic silently dropped
+until it is.
 
 The variable is a `map(bool)`, so an environment override must be an HCL object
 expression in quotes:
