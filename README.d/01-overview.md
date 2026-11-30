@@ -49,6 +49,9 @@ For a reader scanning the repository rather than operating it:
 - An evaluation path that loads a JSONL golden dataset, calls
   `RetrieveAndGenerate`, writes timestamped results, and exposes aggregate
   metrics suitable as a regression baseline
+- A content-safety and audit path: a Bedrock guardrail module for input/output
+  sanitisation, and a Firehose-to-S3 audit-log module for retained
+  prompt/response records
 - Operational tooling: root outputs for every day-to-day identifier, a
   read-only verification script, and documented re-evaluate / DLQ replay paths
 
@@ -60,6 +63,11 @@ function is deliberately minimal (token overlap + exact match) so the pipeline
 contract can stabilise before richer evaluation metrics are added. Regional
 endpoint availability is called out where it affects default behaviour
 (notably `bedrock-agent-runtime` in ap-southeast-4).
+
+The guardrail module and the audit-log module are provisioned, but the
+**LLM proxy that would call the guardrail and write to the audit stream is
+not yet part of this stack**. Until it is, the guardrail exists as a
+publishable policy and the audit bucket stays empty.
 
 ## What this deploys
 
@@ -75,6 +83,8 @@ endpoint availability is called out where it affects default behaviour
 | Retrieval | `modules/aurora-postgres-bedrock-knowledge-base` | Knowledge Base (RDS backend) plus an S3 data source, optionally scoped to a corpus prefix |
 | Documents | `modules/platform/documents-bucket` | Source documents, deliberately outside the cluster |
 | Evaluation output | `modules/platform/evaluation-results-bucket` | Timestamped JSON evaluation results, separate from the documents corpus |
+| Content safety | `modules/aws_bedrock_guardrail` | Input/output guardrail: content filters, denied topics, PII and regexes, banned words; publishes an immutable version |
+| Audit log | `modules/platform/audit-log` | Firehose delivery stream plus versioned, retention-controlled S3 bucket for sanitised prompt/response records |
 | Ingest + evaluate | `modules/rag-pipeline` | S3 -> EventBridge -> SQS (+DLQ) -> Step Functions -> evaluate Lambda -> results bucket; a discovery Lambda resolves concurrent-job conflicts |
 | Naming | `modules/platform/private-dns-zone` | Private zone only; the A record is written by instance userdata |
 

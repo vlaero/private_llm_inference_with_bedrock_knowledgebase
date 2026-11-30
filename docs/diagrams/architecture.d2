@@ -44,6 +44,15 @@
 # hop, and the s3:GetObject grant is scoped to the single object derived
 # from that URI (local.golden_dataset_arn) rather than to the bucket.
 #
+# The audit path is provisioned but not yet produced. modules/platform/audit-log
+# creates the Firehose delivery stream and the audit bucket, and the
+# Firehose -> audit edge shows their relationship. Nothing is drawn into
+# Firehose from a producer, because the LLM proxy that would write to it is
+# not part of this stack yet -- drawing an edge from something undeployed
+# would misrepresent the system. When the proxy lands, its PutRecord calls
+# will need the kinesis_firehose interface endpoint to stay off NAT; see
+# README.d/08-endpoints-and-inputs.md.
+#
 # The evaluate Lambda reaches RetrieveAndGenerate over the interface endpoint
 # fleet (vpce), which is default-on for bedrock-agent-runtime. In a region
 # where that endpoint is not published the call falls back to the NAT gateway
@@ -100,6 +109,12 @@ golden: "S3 golden dataset" {
   shape: cylinder
 }
 
+firehose: "Firehose delivery stream"
+
+audit: "S3 audit log" {
+  shape: cylinder
+}
+
 ud: "S3 userdata" {
   shape: cylinder
 }
@@ -148,3 +163,6 @@ pipeline.sfn -> pipeline.eval_lambda: "InvokeFunction"
 pipeline.eval_lambda -> golden: "GetObject"
 pipeline.eval_lambda -> kb: "RetrieveAndGenerate (via VPCE)"
 pipeline.eval_lambda -> results: "PutObject"
+
+# Audit path (provisioned; producer not yet deployed)
+firehose -> audit: "GZIP objects"

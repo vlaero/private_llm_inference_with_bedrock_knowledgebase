@@ -13,24 +13,42 @@ The S3 stores on the right of the diagram are all reached over the S3 gateway
 endpoint, so none of them costs a NAT hop. That includes the pipeline Lambdas'
 traffic: they are VPC-attached and reach S3 by the same route.
 
-Five of those stores are created by this stack — userdata, model cache, state
-backup, documents and evaluation results. The sixth, the golden dataset, is a
-data location rather than necessarily a managed resource: `golden_dataset_s3_uri`
-may point at a prefix of the documents bucket (outside `ingestion_prefix`, which
-the plan-time guard enforces) or at a bucket this stack does not manage at all.
-Either way the evaluate Lambda reads it through the gateway endpoint, and the
-`s3:GetObject` grant is scoped to the single object derived from that URI rather
-than to the bucket.
+Six of those stores are created by this stack — userdata, model cache, state
+backup, documents, evaluation results and the audit log. The seventh, the
+golden dataset, is a data location rather than necessarily a managed resource:
+`golden_dataset_s3_uri` may point at a prefix of the documents bucket (outside
+`ingestion_prefix`, which the plan-time guard enforces) or at a bucket this
+stack does not manage at all. Either way the evaluate Lambda reads it through
+the gateway endpoint, and the `s3:GetObject` grant is scoped to the single
+object derived from that URI rather than to the bucket.
 
 The evaluate Lambda therefore has two S3 dependencies, not one: it reads the
 golden dataset before the first question and writes the report afterwards.
 Neither needs NAT.
 
-`bedrock-agent-runtime:RetrieveAndGenerate` is reached by the evaluate Lambda
-through the `bedrock_agent_runtime` interface endpoint, which is default-on.
-That endpoint is published in ap-northeast-2 and **not** in ap-southeast-4;
-a deployment in a region where it is absent must disable it explicitly and
-accept NAT egress for that call.
+### Audit log
+
+`modules/platform/audit-log` provisions the two resources intended to hold
+sanitised prompt/response records: a Firehose delivery stream and its S3
+destination. Both sit inside the same S3 access path described above — the
+producer puts to Firehose, and Firehose writes to the bucket via its own
+service role — so neither needs a NAT hop.
+
+The **producer is not yet part of this stack**, which is why the diagram shows
+Firehose and the audit bucket as a disconnected pair. When an LLM proxy is
+deployed in front of the inference path, it should run each prompt and
+response through `modules/aws_bedrock_guardrail` and then put the sanitised
+records onto the stream. Until it does, the stream receives no records and its
+delivery metrics are not meaningful.
+
+The stream is configured as **Direct Put**, not Kinesis Streams, because the
+producer will be a Lambda pushing a few records per request. A stream buffer
+would add a shard minimum and a second IAM grant for no throughput gain at
+this volume. There is deliberately no transformation Lambda in the delivery
+path: attaching one would put a second function between PutRecord and the
+bucket, and a failure there lands in the error prefix *after* Firehose has
+acknowledged the record — the producer would see success while the record
+quietly accumulated as failed.
 
 ## Cost controls
 
@@ -45,8 +63,9 @@ The stack is built so idle cost can be driven down without redesign:
 | Pipeline lifecycle | The ingest + evaluate module can be destroyed independently of the documents bucket. SQS, the DLQ, Lambdas, and the state machine leave with it. |
 | No always-on ALB | `sg_alb` exists for a future caller; nothing public is attached by default. |
 
-Documents and evaluation-result objects are the durable artefacts. Vectors are
-recomputable; the cluster is deliberately disposable (`skip_final_snapshot = true`).
+Documents, evaluation-result objects and audit records are the durable
+artefacts. Vectors are recomputable; the cluster is deliberately disposable
+(`skip_final_snapshot = true`).
 
 ## Ingest + evaluate pipeline
 

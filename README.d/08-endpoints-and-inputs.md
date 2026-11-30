@@ -26,13 +26,15 @@ same as the other interface endpoints — 3 AZs × $0.01/AZ-hour. Disabling it
 also disables that saving, which is a deliberate, supported configuration: the
 traffic falls back to NAT and no code change is needed.
 
-`kinesis_firehose` is offered for a future consumer that delivers data to a
-Kinesis Data Firehose stream — an export of evaluation results, for example.
-Nothing in this stack writes to Firehose today, so it stays default-off; turn
-it on with `vpc_endpoints = { kinesis_firehose = true }` when something does.
-As with every interface endpoint it shares the endpoint SG, so a caller whose
-security group is not registered there will see its traffic silently dropped
-until it is.
+`kinesis_firehose` is offered for the audit-log path. `modules/platform/audit-log`
+provisions the delivery stream and its S3 destination today, but the producer —
+a sanitising LLM proxy — is not yet part of this stack, so nothing puts
+records on the stream and the endpoint stays default-off. Turn it on with
+`vpc_endpoints = { kinesis_firehose = true }` when the proxy is deployed; it
+runs inside a private subnet, so without the endpoint its `PutRecord` calls
+egress through NAT. As with every interface endpoint it shares the endpoint
+SG, so a caller whose security group is not registered there will see its
+traffic silently dropped until it is.
 
 The variable is a `map(bool)`, so an environment override must be an HCL object
 expression in quotes:

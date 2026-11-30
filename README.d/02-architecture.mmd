@@ -19,6 +19,12 @@ flowchart TB
   %% README.d/03-architecture.md. It is drawn as a store either way because
   %% the evaluate Lambda's read is identical.
   Golden["S3 golden dataset"]
+  %% Firehose and the audit bucket are provisioned today, but their producer
+  %% -- a sanitising LLM proxy in front of the inference path -- is not yet
+  %% part of this stack. No edge is drawn into Firehose for that reason,
+  %% because drawing one would be a lie. See README.d/03-architecture.md.
+  Firehose["Firehose delivery stream"]
+  Audit["S3 audit log"]
   UD["S3 userdata"]
   MC["S3 model cache"]
   BK["S3 state backup"]
@@ -57,3 +63,5 @@ flowchart TB
   EvalLambda -->|"GetObject"| Golden
   EvalLambda -->|"RetrieveAndGenerate (via VPCE)"| KB
   EvalLambda -->|"PutObject"| Results
+
+  Firehose -->|"GZIP objects"| Audit

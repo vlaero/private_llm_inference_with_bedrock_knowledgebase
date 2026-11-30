@@ -22,10 +22,22 @@ aws s3 sync "s3://$DOCS_BUCKET/"                       ./documents/
 aws s3 sync "s3://$RESULTS_BUCKET/evaluation-results/" ./evaluation-results/
 ~~~
 
-The five S3 buckets (userdata, model cache, state backup, documents,
-evaluation results) do not set `force_destroy = true`, so a non-empty bucket
-causes destroy to fail with a clear error rather than being silently
-emptied — a final guard against the export above being skipped by mistake.
+The six S3 buckets (userdata, model cache, state backup, documents,
+evaluation results, audit log) do not set `force_destroy = true`, so a
+non-empty bucket causes destroy to fail with a clear error rather than being
+silently emptied — a final guard against the export above being skipped by
+mistake.
+
+Once the LLM proxy starts producing records (see `README.d/13-operations.md`),
+the audit bucket becomes compliance-sensitive: emptying it does not merely
+lose audit records, it removes the retention trail. Export it explicitly
+before destroy. The bucket id is a module output today, not yet re-exported
+at the root; add `audit_log_bucket_id` to root `outputs.tf` and use:
+
+~~~bash
+AUDIT_BUCKET=$(tofu output -raw audit_log_bucket_id)
+aws s3 sync "s3://$AUDIT_BUCKET/" ./audit-log/
+~~~
 
 The persistent NAT EIP is released on destroy despite being stable across
 applies. The pull-through secrets are force-deleted by default

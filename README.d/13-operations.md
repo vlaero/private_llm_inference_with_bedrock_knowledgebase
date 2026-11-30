@@ -113,6 +113,38 @@ Richer metrics — LLM-as-judge, faithfulness, context precision, or a RAGAS-sty
 suite — can replace the scoring function without changing the state machine or
 the results-bucket layout.
 
+## Audit log
+
+`modules/platform/audit-log` provisions the two resources intended to hold
+sanitised prompt/response records: a Firehose delivery stream and its S3
+destination. **Nothing in this stack writes to them yet.** The producer is a
+planned sanitising LLM proxy in front of the inference path, which will run
+each prompt and response through `modules/aws_bedrock_guardrail` before
+putting the sanitised record on the stream. Until that proxy exists, the
+stream receives no records and its CloudWatch metrics are not meaningful.
+
+Points an operator should watch when the proxy goes live:
+
+- **Records layout.** Delivered records land GZIP-compressed under
+  `records/year=.../month=.../day=.../hour=.../`. Delivery failures land under
+  `errors/year=.../month=.../day=.../<error-type>/`. When a delivery log line
+  reports a rejected record, the corresponding object is under `errors/` —
+  the cause is almost always a wrong content type or an oversized record, not
+  a bucket-policy change.
+- **Sanitisation is the producer's responsibility.** The module stores what it
+  is given and applies no filtering. If the proxy puts unguarded text on the
+  stream, the "sanitised" qualifier in the bucket's name is false.
+- **Retention.** Default 90 days on live objects and 30 days on noncurrent
+  versions, tunable with `retention_days` on the module call (`null` disables
+  the lifecycle rule entirely).
+- **VPC endpoint.** `kinesis_firehose` is off by default (see
+  `README.d/08-endpoints-and-inputs.md`). Enable it with
+  `vpc_endpoints = { kinesis_firehose = true }` when the proxy is deployed,
+  otherwise its `PutRecord` calls egress through NAT.
+- **Health metric.** `AWS/Firehose` `DeliveryToS3.Success` on the delivery
+  stream name. The module does not provision an alarm on it; add one when the
+  proxy is live and the stream starts carrying traffic.
+
 ## Re-evaluating
 
 The evaluation Lambda can be invoked directly against an existing ingestion
@@ -229,6 +261,8 @@ Neuron path is still vLLM so it is also 8000.
 | `avg_token_overlap` is 0.0 with `failed: 0` | The golden dataset had no answer field the handler recognised; see `ANSWER_FIELDS` in `modules/rag-pipeline/evaluate/handler.py` and the `lambda golden dataset` line in section 7 of the verify script |
 | Aggregate shows `total_questions: 0` | A schema mismatch on the golden dataset. The handler now raises rather than writing an empty report |
 | Messages accumulate in the DLQ | The start Lambda is failing on `start_execution`. Check IAM (`states:StartExecution`) and the state-machine definition. Inspect with `aws sqs receive-message --queue-url "$(tofu output -raw rag_pipeline_dlq_url)"` |
+| No records in the audit bucket | Expected: nothing in this stack produces to the audit stream yet. Enable `kinesis_firehose` and deploy the proxy to start populating it |
+| Records land under `errors/` instead of `records/` | Producer sent something S3 rejected: wrong content type, oversized record, or a change to the Firehose role's policy. The error-type sub-prefix names the cause |
 | Changing desired capacity does nothing | Expected; the ASG ignores it after creation |
 | Launch template change has no effect on running instances | Expected; userdata runs once per boot |
 | Cannot SSH | No port 22 ingress; use Session Manager, whose endpoints are listed in `README.d/09-outputs-and-security.md` |

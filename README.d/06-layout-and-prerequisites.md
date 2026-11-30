@@ -12,10 +12,11 @@
 └── modules/
     ├── vpc/  vpc-endpoints/  ecr_pull_through/  s3-backup/
     ├── aurora-postgres-bedrock-knowledge-base/
+    ├── aws_bedrock_guardrail/
     ├── rag-pipeline/       # ingest + evaluate (SQS + Lambdas + Step Functions)
     │                       # evaluate/handler.py, templates/*.tftpl
     ├── platform/           # documents-bucket, evaluation-results-bucket,
-    │                       # private-dns-zone, vpc-endpoints-sg
+    │                       # private-dns-zone, vpc-endpoints-sg, audit-log
     └── workloads/ec2-spot-llm-stack/
                             # asg-spot, security-groups
 ```
