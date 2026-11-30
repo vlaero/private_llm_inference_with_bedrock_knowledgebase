@@ -256,27 +256,8 @@ variable "use_az_count" {
 }
 
 variable "asg_desired_capacity" {
-  description = <<-EOT
-    Baseline ASG capacity, applied only when the ASG is first created.
-
-    The ASG sets lifecycle.ignore_changes = [desired_capacity], because ASG
-    scaling events (Spot rebalance, manual set-desired-capacity) would
-    otherwise show up as perpetual plan diffs. The consequence is that
-    changing this variable has NO effect on an existing ASG: the plan will
-    be silent and the running capacity unchanged.
-
-    To scale an existing deployment, use the API:
-
-      aws autoscaling set-desired-capacity \\
-        --auto-scaling-group-name <project>-<environment>-spot-asg \\
-        --desired-capacity N \\
-        --region <aws_region>
-
-    See README.d/15-idle-and-restore.md for the idle/restore workflow this
-    matters to.
-  EOT
-  type        = number
-  default     = 1
+  type    = number
+  default = 1
 }
 
 variable "asg_instance_types" {
