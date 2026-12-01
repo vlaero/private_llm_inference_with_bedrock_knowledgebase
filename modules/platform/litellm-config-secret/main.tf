@@ -1,3 +1,4 @@
+# platform/litellm-config-secret/main.tf
 #
 # Secrets Manager container for the LiteLLM proxy configuration.
 #
