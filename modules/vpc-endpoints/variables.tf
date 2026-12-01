@@ -37,7 +37,18 @@ variable "endpoints" {
     enabled by default.
 
     Defaults: s3, ecr_api, ecr_dkr, ssm, ssmmessages, logs,
-    bedrock_agent_runtime, bedrock_runtime = true; everything else = false.
+    bedrock_agent_runtime, bedrock_runtime, secretsmanager,
+    kinesis_firehose = true; everything else = false.
+
+    secretsmanager and kinesis_firehose are on by default for the LLM proxy
+    layer planned in front of the inference port: the proxy reads its
+    configuration from Secrets Manager at start and writes sanitised records
+    to Firehose with a blocking audit write. Sending either through NAT works,
+    which is why the omission is easy to miss -- there is no error, only a
+    silent dependency on the NAT gateway. Neither carries traffic until the
+    proxy is deployed, so a deployment without it can disable both:
+
+      endpoints = { secretsmanager = false, kinesis_firehose = false }
 
     bedrock_runtime is on by default for the LLM proxy layer that is planned
     in front of the inference port: bedrock-runtime:ApplyGuardrail is a

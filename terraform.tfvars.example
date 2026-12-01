@@ -132,7 +132,8 @@ golden_dataset_s3_uri = "s3://REPLACE_WITH_GOLDEN_BUCKET/golden/eval.jsonl"
 
 # --- VPC endpoint overrides --------------------------------------------------
 # Default: {} — only the default-on set is created (s3, ecr_api, ecr_dkr, ssm,
-# ssmmessages, logs, bedrock_agent_runtime, bedrock_runtime).
+# ssmmessages, logs, bedrock_agent_runtime, bedrock_runtime, secretsmanager,
+# kinesis_firehose).
 #
 # Set keys here to enable extra endpoints on top of the defaults, or to false
 # to disable a default one. The full key list is the catalogue in
@@ -147,9 +148,16 @@ golden_dataset_s3_uri = "s3://REPLACE_WITH_GOLDEN_BUCKET/golden/eval.jsonl"
 #
 # Other examples:
 # vpc_endpoints = {
-#   sts            = true
-#   kms            = true
-#   secretsmanager = true
+#   sts = true
+#   kms = true
+# }
+#
+# Recover the two proxy-layer endpoints' idle cost before the proxy exists.
+# Nothing in the stack reads a secret from inside the VPC today (the ECR
+# pull-through cache is resolved service-side) and nothing writes to Firehose:
+# vpc_endpoints = {
+#   secretsmanager   = false
+#   kinesis_firehose = false
 # }
 
 # --- Corpus prefix -----------------------------------------------------------

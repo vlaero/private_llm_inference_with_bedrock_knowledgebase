@@ -21,7 +21,8 @@ data "aws_region" "current" {}
 # var.endpoints (root: var.vpc_endpoints).
 #
 # DEFAULT-ON SET: s3, ecr_api, ecr_dkr, ssm, ssmmessages, logs,
-# bedrock_agent_runtime, bedrock_runtime. Everything else is default-off.
+# bedrock_agent_runtime, bedrock_runtime, secretsmanager, kinesis_firehose.
+# Everything else is default-off.
 #
 # bedrock_agent_runtime is on by default because the RAG pipeline's evaluate
 # Lambda runs inside a private subnet, and RetrieveAndGenerate would otherwise
@@ -121,6 +122,49 @@ locals {
       default_enabled = true
     }
 
+    # --- Default-on endpoints added for the LLM proxy layer ---
+
+    # Secrets Manager, for the proxy's configuration and proxy master key.
+    #
+    # Default-on because a Fargate task resolves its secrets at start: without
+    # this endpoint every task launch egresses through NAT, which is both a
+    # latency cost on every scale-out and an availability dependency on the
+    # NAT gateway that has nothing to do with the secret itself.
+    #
+    # It is NOT needed for the ECR pull-through cache. The ECR service
+    # resolves those credentials itself, AWS-side, so an EC2-only deployment
+    # gains nothing from this endpoint and can disable it:
+    #
+    #   vpc_endpoints = { secretsmanager = false }
+    secretsmanager = {
+      service         = "secretsmanager"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = true
+    }
+
+    # Kinesis Data Firehose, for the audit-log path.
+    #
+    # Default-on because the proxy's default audit_write_mode is "blocking": a
+    # failed audit write fails the request. Sending that write through NAT
+    # would make request success depend on the NAT gateway, which is a much
+    # stronger coupling than a routing detail.
+    #
+    # Nothing produces to the stream yet, so this endpoint currently carries
+    # no traffic. A deployment that is not yet running the proxy can disable
+    # it and recover the idle cost:
+    #
+    #   vpc_endpoints = { kinesis_firehose = false }
+    #
+    # The name matches the AWS service name kinesis-firehose, which the
+    # upstream module expands to com.amazonaws.<region>.kinesis-firehose.
+    kinesis_firehose = {
+      service         = "kinesis-firehose"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = true
+    }
+
     # --- Default-off Gateway endpoints ---
     # Gateway endpoints attach to private route tables rather than subnets,
     # so they need no security group and no private DNS.
@@ -169,13 +213,6 @@ locals {
       default_enabled = false
     }
 
-    secretsmanager = {
-      service         = "secretsmanager"
-      type            = "Interface"
-      private_dns     = true
-      default_enabled = false
-    }
-
     # --- Default-off endpoints (newly selectable) ---
 
     sts = {
@@ -195,29 +232,6 @@ locals {
 
     lambda = {
       service         = "lambda"
-      type            = "Interface"
-      private_dns     = true
-      default_enabled = false
-    }
-
-    # --- Default-off endpoints (streaming / data delivery) ---
-
-    # Kinesis Data Firehose delivery streams.
-    #
-    # Default-off: nothing in this stack writes to Firehose today, so the
-    # endpoint exists for a future consumer (for example an export of
-    # evaluation results, or delivery of invocation logs to a data lake)
-    # rather than for current traffic. Enabling it is a one-key override:
-    #
-    #   vpc_endpoints = { kinesis_firehose = true }
-    #
-    # The name matches the AWS service name kinesis-firehose, which the
-    # upstream module expands to
-    # com.amazonaws.<region>.kinesis-firehose. Availability is per-region;
-    # verify with describe-vpc-endpoint-services before enabling if the
-    # deployment region is unusual.
-    kinesis_firehose = {
-      service         = "kinesis-firehose"
       type            = "Interface"
       private_dns     = true
       default_enabled = false

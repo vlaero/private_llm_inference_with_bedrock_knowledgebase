@@ -58,12 +58,12 @@ endpoint sections.
   (no port 22).
 - **Private DNS only.** The model endpoint is published in a private Route 53
   zone; there is no public record managed by this stack.
-- **Endpoint-first egress.** ECR, S3, Logs, SSM, and (where published)
-  `bedrock-agent-runtime` and `bedrock-runtime` prefer VPC endpoints. The two
-  Bedrock endpoints are separate services: the first serves
-  `RetrieveAndGenerate` and ingestion, the second serves `ApplyGuardrail` and
-  model invocation. NAT exists as a controlled fallback, not the default path
-  for those services. Today it is exercised
+- **Endpoint-first egress.** ECR, S3, Logs, SSM, Secrets Manager, Firehose,
+  and (where published) `bedrock-agent-runtime` and `bedrock-runtime` prefer
+  VPC endpoints. The two Bedrock endpoints are separate services: the first
+  serves `RetrieveAndGenerate` and ingestion, the second serves
+  `ApplyGuardrail` and model invocation. NAT exists as a controlled fallback,
+  not the default path for those services. Today it is exercised
   mainly during userdata/bootstrap work on the EC2 inference instances;
   moving inference to Spot ECS or Bedrock would reduce that traffic further.
 - **Separation of corpus and vectors.** The documents bucket sits outside the

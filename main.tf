@@ -55,12 +55,16 @@ module "vpc_endpoints_sg" {
   # dropped, which reads like an IAM problem at the application layer.
   #
   #   sg_app        the LLM instances and the evaluate Lambda
-  #   sg_proxy      append when the Litellm-Gateway Fargate service is
-  #                 created; without it ApplyGuardrail and the audit write
-  #                 both egress through NAT rather than failing loudly
-  source_security_group_ids = [
-    module.security_groups.sg_app.security_group_id,
-  ]
+  #   sg_proxy      the LitellM-Gateway Fargate service, supplied through
+  #                 var.extra_endpoint_source_security_group_ids. Without it
+  #                 ApplyGuardrail and the audit write both egress through NAT
+  #                 rather than failing, so the omission is silent.
+  source_security_group_ids = concat(
+    [
+      module.security_groups.sg_app.security_group_id,
+    ],
+    var.extra_endpoint_source_security_group_ids,
+  )
 
   tags = var.tags
 }

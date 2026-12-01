@@ -43,7 +43,8 @@ variable "single_nat_gateway" {
 # the endpoints you want to differ from the defaults.
 #
 # Defaults: s3, ecr_api, ecr_dkr, ssm, ssmmessages, logs,
-# bedrock_agent_runtime, bedrock_runtime = true; everything else = false.
+# bedrock_agent_runtime, bedrock_runtime, secretsmanager, kinesis_firehose
+# = true; everything else = false.
 #
 # bedrock_agent_runtime is on by default because the RAG pipeline's evaluate
 # Lambda runs inside a private subnet; without this endpoint every
@@ -71,15 +72,15 @@ variable "single_nat_gateway" {
 # This variable is a map(bool), so TF_VAR_vpc_endpoints must hold an HCL
 # object expression, not a bare string. Quote it:
 #
-#   # add STS/KMS/Secrets Manager on top of the defaults
-#   export TF_VAR_vpc_endpoints='{ sts = true, kms = true, secretsmanager = true }'
+#   # add STS and KMS on top of the defaults
+#   export TF_VAR_vpc_endpoints='{ sts = true, kms = true }'
 #
 #   # turn OFF a default-on endpoint (must be an explicit false)
 #   export TF_VAR_vpc_endpoints='{ s3 = false }'
 #
-# There is no "enable only these" mode: the map above yields STS + KMS +
-# Secrets Manager *plus* the eight defaults. Turning a default-on endpoint off
-# means naming it with false.
+# There is no "enable only these" mode: the map above yields STS + KMS *plus*
+# the ten defaults. Turning a default-on endpoint off means naming it with
+# false.
 #
 # Precedence is the reverse of what most people expect: environment variables
 # are the LOWEST precedence source. Any terraform.tfvars, *.auto.tfvars or
@@ -96,6 +97,35 @@ variable "vpc_endpoints" {
   description = "Per-endpoint enable/disable overrides for VPC endpoints. Keys must match entries in the module endpoint catalogue."
   type        = map(bool)
   default     = {}
+}
+
+variable "extra_endpoint_source_security_group_ids" {
+  description = <<-EOT
+    Additional security groups permitted to reach the interface VPC endpoints.
+
+    Merged into the endpoint SG's source list alongside sg_app. This exists so
+    that registering a new workload's security group is a one-line tfvars edit
+    rather than an edit to main.tf, which is the kind of change that gets
+    forgotten.
+
+    The planned LitellM proxy is the first expected entry. Without it the
+    proxy's ApplyGuardrail calls and Firehose writes still succeed -- they
+    simply egress through the NAT gateway instead -- so the omission produces
+    no error, only a silent dependency on NAT. That is why the slot exists
+    before the security group does.
+
+    Consistent with the module's own validation, entries must be unique: a
+    duplicate is rejected at plan time by validate_vpc_endpoints_sg.
+
+    Empty (the default) registers nothing beyond sg_app.
+  EOT
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = length(var.extra_endpoint_source_security_group_ids) == length(distinct(var.extra_endpoint_source_security_group_ids))
+    error_message = "extra_endpoint_source_security_group_ids contains duplicates. The endpoint SG creates one ingress rule per entry, and AWS rejects identical rules."
+  }
 }
 
 variable "azs" {

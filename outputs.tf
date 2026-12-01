@@ -74,6 +74,25 @@ output "knowledge_base_data_source_id" {
   value       = module.aurora_postgres_bedrock_knowledge_base.data_source_id
 }
 
+output "knowledge_base_generation_model_arn" {
+  description = <<-EOT
+    ARN of the generation model that RetrieveAndGenerate invokes, resolved from
+    knowledge_base_evaluation_model_id into whichever of the three accepted
+    forms applied.
+
+    One model, two callers: the evaluate Lambda uses it today, and the planned
+    LitellM proxy will pass the same ARN when it calls RetrieveAndGenerate.
+    Keeping both on one variable is deliberate -- if the proxy generated with a
+    different model, the evaluation baseline would stop describing production.
+
+    When the proxy's model invocation is enabled, this is the first entry of
+    its model_arns. A cross-region inference profile needs the underlying
+    foundation-model ARN as well, which cannot be derived here, so pair it
+    with "arn:aws:bedrock:*::foundation-model/*".
+  EOT
+  value       = module.rag_pipeline.evaluation_model_arn
+}
+
 # --- Ingest + evaluate pipeline ---
 # The state machine, the two queues and the evaluate Lambda are created by the
 # rag-pipeline module, so their identifiers are outputs rather than inputs.

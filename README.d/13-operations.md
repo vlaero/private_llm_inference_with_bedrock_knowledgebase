@@ -137,10 +137,13 @@ Points an operator should watch when the proxy goes live:
 - **Retention.** Default 90 days on live objects and 30 days on noncurrent
   versions, tunable with `retention_days` on the module call (`null` disables
   the lifecycle rule entirely).
-- **VPC endpoint.** `kinesis_firehose` is off by default (see
-  `README.d/08-endpoints-and-inputs.md`). Enable it with
-  `vpc_endpoints = { kinesis_firehose = true }` when the proxy is deployed,
-  otherwise its `PutRecord` calls egress through NAT.
+- **VPC endpoint.** `kinesis_firehose` is default-on (see
+  `README.d/08-endpoints-and-inputs.md`), because the default
+  `audit_write_mode` of `"blocking"` makes a failed audit write fail the
+  request — so a NAT hop on this path would be an availability dependency
+  rather than a routing detail. It carries no traffic until the proxy exists,
+  so `vpc_endpoints = { kinesis_firehose = false }` is the way to avoid the
+  idle cost in the meantime.
 - **Health metric.** `AWS/Firehose` `DeliveryToS3.Success` on the delivery
   stream name. The module does not provision an alarm on it; add one when the
   proxy is live and the stream starts carrying traffic.

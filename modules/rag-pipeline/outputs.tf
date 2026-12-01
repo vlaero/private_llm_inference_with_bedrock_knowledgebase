@@ -42,3 +42,26 @@ output "sqs_dlq_url" {
   description = "URL of the ingestion dead-letter queue, for `aws sqs receive-message` (inspect) and `aws sqs send-message` (replay after fixing the cause)."
   value       = aws_sqs_queue.ingestion_events_dlq.url
 }
+
+output "evaluation_model_arn" {
+  description = <<-EOT
+    The generation model ARN that local.evaluation_model_arn resolved from
+    var.evaluation_model_id, in whichever of the three accepted forms applied
+    (foundation-model ARN, inference-profile ARN, or a full ARN passed through
+    unchanged).
+
+    Exported so a caller that also invokes this model does not have to
+    re-derive it. The planned LitellM proxy uses it as one of its model_arns:
+    the proxy's RetrieveAndGenerate and this pipeline's must target the same
+    model, or the evaluation baseline stops describing production.
+
+    Re-deriving the ARN at the call site would duplicate the inference-profile
+    prefix detection below and invite exactly the drift this output prevents.
+
+    Note it is the ONE resource named by configuration. A cross-region
+    inference profile also needs the underlying foundation-model ARN, which
+    cannot be known here; pair this with
+    "arn:aws:bedrock:*::foundation-model/*" when granting InvokeModel.
+  EOT
+  value       = local.evaluation_model_arn
+}

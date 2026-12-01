@@ -514,7 +514,7 @@ the plan.
 
 | Default on | Default off |
 |---|---|
-| `s3` (gateway), `ecr_api`, `ecr_dkr`, `ssm`, `ssmmessages`, `logs`, `bedrock_agent_runtime`, `bedrock_runtime` | `dynamodb`, `ecs`, `ecs_agent`, `ec2`, `ec2messages`, `kms`, `secretsmanager`, `sts`, `monitoring`, `lambda`, `kinesis_firehose`, `sagemaker_api`, `sagemaker_runtime`, `sagemaker_featurestore_runtime`, `sagemaker_studio`, `bedrock`, `bedrock_agent`, `bedrock_mantle`, `bedrock_agentcore` |
+| `s3` (gateway), `ecr_api`, `ecr_dkr`, `ssm`, `ssmmessages`, `logs`, `bedrock_agent_runtime`, `bedrock_runtime`, `secretsmanager`, `kinesis_firehose` | `dynamodb`, `ecs`, `ecs_agent`, `ec2`, `ec2messages`, `kms`, `sts`, `monitoring`, `lambda`, `sagemaker_api`, `sagemaker_runtime`, `sagemaker_featurestore_runtime`, `sagemaker_studio`, `bedrock`, `bedrock_agent`, `bedrock_mantle`, `bedrock_agentcore` |
 
 Three of the default-off entries are not published in `ap-southeast-4`, so
 enabling them fails at apply: `sagemaker_featurestore_runtime`,
@@ -523,9 +523,19 @@ published in `ap-southeast-4`, but it is default-on — so a deployment in that
 region must set `bedrock_agent_runtime = false` explicitly, not merely omit
 it. That returns `RetrieveAndGenerate` to the NAT gateway.
 
-`secretsmanager` is not needed for the pull-through cache: the ECR service
-resolves the credential, not the instance. Enable it only if instance-side code
-reads a secret directly.
+`secretsmanager` is default-on for the LLM proxy layer: a Fargate task
+resolves its configuration and proxy master key from Secrets Manager at start,
+so without this endpoint every task launch egresses through NAT. That is a
+latency cost on each scale-out and an availability dependency on the NAT
+gateway that has nothing to do with the secret.
+
+It is still **not** needed for the pull-through cache — the ECR service
+resolves those credentials itself, AWS-side — so an EC2-only deployment gains
+nothing from it. Disable it there with:
+
+~~~bash
+vpc_endpoints = { secretsmanager = false }
+~~~
 
 `bedrock_agent_runtime` is the endpoint the evaluation Lambda uses to reach
 `RetrieveAndGenerate`. It is on by default because that call would otherwise
@@ -549,25 +559,36 @@ NAT gateway's byte count and in the fact that the "no NAT on the audit path"
 property is quietly false. Like `bedrock_agent_runtime` it is default-on, and
 a region that does not publish it should disable it explicitly.
 
-`kinesis_firehose` is offered for the audit-log path. `modules/platform/audit-log`
-provisions the delivery stream and its S3 destination today, but the producer —
-a sanitising LLM proxy — is not yet part of this stack, so nothing puts
-records on the stream and the endpoint stays default-off. Turn it on with
-`vpc_endpoints = { kinesis_firehose = true }` when the proxy is deployed; it
-runs inside a private subnet, so without the endpoint its `PutRecord` calls
-egress through NAT. As with every interface endpoint it shares the endpoint
-SG, so a caller whose security group is not registered there will see its
-traffic silently dropped until it is.
+`kinesis_firehose` is default-on for the audit-log path.
+`modules/platform/audit-log` provisions the delivery stream and its S3
+destination; the LitellM proxy layer planned in front of the inference port is
+its producer.
+
+The default `audit_write_mode` is `"blocking"`, meaning a failed audit write
+fails the request. Sending that write through NAT would make request success
+depend on the NAT gateway — a much stronger coupling than a routing detail,
+and the argument for the endpoint rather than the fallback.
+
+Nothing produces to the stream yet, so the endpoint currently carries no
+traffic. A deployment that is not yet running the proxy can recover the idle
+cost with `vpc_endpoints = { kinesis_firehose = false }`. As with every
+interface endpoint it shares the endpoint SG, so a caller whose security group
+is not registered there will see its traffic silently dropped until it is.
+
+Ten default-on endpoints at three AZs each is 30 endpoint-AZ-hours per hour,
+about $220/month at $0.01 per AZ-hour. `secretsmanager` and `kinesis_firehose`
+account for about $44/month of that and are both inert until the proxy exists,
+which is why disabling them is documented above rather than discouraged.
 
 The variable is a `map(bool)`, so an environment override must be an HCL object
 expression in quotes:
 
 ~~~bash
-export TF_VAR_vpc_endpoints='{ sts = true, kms = true, secretsmanager = true }'
+export TF_VAR_vpc_endpoints='{ sts = true, kms = true }'
 ~~~
 
 There is no "enable only these" mode — the map above yields those three *plus*
-the eight defaults. Turning a default-on endpoint off means naming it explicitly
+the ten defaults. Turning a default-on endpoint off means naming it explicitly
 with `false`. Any tfvars file wins over `TF_VAR`, and the map is replaced
 wholesale rather than merged key by key. Old per-endpoint flags such as
 `TF_VAR_enable_ecr_endpoint` no longer exist and are ignored silently.
@@ -690,12 +711,12 @@ endpoint sections.
   (no port 22).
 - **Private DNS only.** The model endpoint is published in a private Route 53
   zone; there is no public record managed by this stack.
-- **Endpoint-first egress.** ECR, S3, Logs, SSM, and (where published)
-  `bedrock-agent-runtime` and `bedrock-runtime` prefer VPC endpoints. The two
-  Bedrock endpoints are separate services: the first serves
-  `RetrieveAndGenerate` and ingestion, the second serves `ApplyGuardrail` and
-  model invocation. NAT exists as a controlled fallback, not the default path
-  for those services. Today it is exercised
+- **Endpoint-first egress.** ECR, S3, Logs, SSM, Secrets Manager, Firehose,
+  and (where published) `bedrock-agent-runtime` and `bedrock-runtime` prefer
+  VPC endpoints. The two Bedrock endpoints are separate services: the first
+  serves `RetrieveAndGenerate` and ingestion, the second serves
+  `ApplyGuardrail` and model invocation. NAT exists as a controlled fallback,
+  not the default path for those services. Today it is exercised
   mainly during userdata/bootstrap work on the EC2 inference instances;
   moving inference to Spot ECS or Bedrock would reduce that traffic further.
 - **Separation of corpus and vectors.** The documents bucket sits outside the
@@ -1106,10 +1127,13 @@ Points an operator should watch when the proxy goes live:
 - **Retention.** Default 90 days on live objects and 30 days on noncurrent
   versions, tunable with `retention_days` on the module call (`null` disables
   the lifecycle rule entirely).
-- **VPC endpoint.** `kinesis_firehose` is off by default (see
-  `README.d/08-endpoints-and-inputs.md`). Enable it with
-  `vpc_endpoints = { kinesis_firehose = true }` when the proxy is deployed,
-  otherwise its `PutRecord` calls egress through NAT.
+- **VPC endpoint.** `kinesis_firehose` is default-on (see
+  `README.d/08-endpoints-and-inputs.md`), because the default
+  `audit_write_mode` of `"blocking"` makes a failed audit write fail the
+  request — so a NAT hop on this path would be an availability dependency
+  rather than a routing detail. It carries no traffic until the proxy exists,
+  so `vpc_endpoints = { kinesis_firehose = false }` is the way to avoid the
+  idle cost in the meantime.
 - **Health metric.** `AWS/Firehose` `DeliveryToS3.Success` on the delivery
   stream name. The module does not provision an alarm on it; add one when the
   proxy is live and the stream starts carrying traffic.
