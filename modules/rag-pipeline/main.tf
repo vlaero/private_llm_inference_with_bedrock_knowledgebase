@@ -144,8 +144,8 @@ resource "terraform_data" "validate_golden_dataset_separation" {
 # human to look at it.
 resource "aws_sqs_queue" "ingestion_events_dlq" {
   name                      = "${var.name_prefix}-kb-ingestion-events-dlq"
-  message_retention_seconds = 1209600  # 14 days
-  receive_wait_time_seconds = 20       # long polling for operator tooling
+  message_retention_seconds = 1209600 # 14 days
+  receive_wait_time_seconds = 20      # long polling for operator tooling
 
   tags = {
     Purpose = "Bedrock KB ingestion trigger dead-letter queue"
@@ -154,9 +154,9 @@ resource "aws_sqs_queue" "ingestion_events_dlq" {
 
 resource "aws_sqs_queue" "ingestion_events" {
   name                       = "${var.name_prefix}-kb-ingestion-events"
-  visibility_timeout_seconds = 300          # longer than Lambda timeout
+  visibility_timeout_seconds = 300 # longer than Lambda timeout
   message_retention_seconds  = 86400
-  receive_wait_time_seconds  = 10           # long polling
+  receive_wait_time_seconds  = 10 # long polling
 
   # After maxReceiveCount failed receives SQS moves the message to the DLQ.
   # The Lambda either returns 200 (batch considered successful, messages
@@ -386,9 +386,9 @@ resource "aws_lambda_function" "start_pipeline" {
   function_name = "${var.name_prefix}-start-kb-pipeline"
   role          = aws_iam_role.lambda_start.arn
   handler       = "handler.handler"
-  runtime     = "python3.14"
-  timeout     = 60
-  memory_size = 128
+  runtime       = "python3.14"
+  timeout       = 60
+  memory_size   = 128
 
   filename         = data.archive_file.start_pipeline.output_path
   source_code_hash = data.archive_file.start_pipeline.output_base64sha256
@@ -428,8 +428,8 @@ resource "aws_iam_role" "lambda_start" {
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
-      Action = "sts:AssumeRole"
-      Effect = "Allow"
+      Action    = "sts:AssumeRole"
+      Effect    = "Allow"
       Principal = { Service = "lambda.amazonaws.com" }
     }]
   })
@@ -746,18 +746,18 @@ resource "aws_sfn_state_machine" "ingest_evaluate" {
   definition = templatefile("${path.module}/templates/ingest_evaluate.asl.json.tftpl", {
     # jsonencode emits a valid JSON string literal (quoted and escaped), so a
     # value containing a quote or backslash cannot break the definition.
-    knowledge_base_id      = jsonencode(var.knowledge_base_id)
-    data_source_id         = jsonencode(var.data_source_id)
-    evaluation_lambda_arn  = jsonencode(aws_lambda_function.evaluate.arn)
+    knowledge_base_id       = jsonencode(var.knowledge_base_id)
+    data_source_id          = jsonencode(var.data_source_id)
+    evaluation_lambda_arn   = jsonencode(aws_lambda_function.evaluate.arn)
     discover_job_lambda_arn = jsonencode(aws_lambda_function.discover_job.arn)
-    golden_dataset_uri     = jsonencode(var.golden_dataset_s3_uri)
-    results_prefix         = jsonencode(var.results_prefix)
+    golden_dataset_uri      = jsonencode(var.golden_dataset_s3_uri)
+    results_prefix          = jsonencode(var.results_prefix)
   })
 
   logging_configuration {
     log_destination        = "${aws_cloudwatch_log_group.sfn.arn}:*"
     include_execution_data = true
-    level                  = "ERROR"   # or "ALL" while developing
+    level                  = "ERROR" # or "ALL" while developing
   }
 
   tags = merge(var.tags, {
@@ -898,9 +898,9 @@ resource "aws_iam_role_policy" "evaluate" {
       # resource, not the model resource, so it cannot share the statement
       # above.
       {
-        Sid      = "BedrockInferenceProfile"
-        Effect   = "Allow"
-        Action   = ["bedrock:GetInferenceProfile"]
+        Sid    = "BedrockInferenceProfile"
+        Effect = "Allow"
+        Action = ["bedrock:GetInferenceProfile"]
         Resource = [
           "arn:aws:bedrock:*:${data.aws_caller_identity.current.account_id}:inference-profile/*"
         ]
@@ -923,7 +923,7 @@ resource "aws_lambda_function" "evaluate" {
   function_name = "${var.name_prefix}-evaluate"
   role          = aws_iam_role.evaluate.arn
   handler       = "handler.handler"
-  runtime = "python3.14"
+  runtime       = "python3.14"
   # 900 s rather than 300 s: one RetrieveAndGenerate per golden item at 2-5 s
   # each, plus cold start and the S3 round-trip, approaches 300 s for a
   # 55-question dataset and exceeds it on any growth.
@@ -935,11 +935,11 @@ resource "aws_lambda_function" "evaluate" {
 
   environment {
     variables = {
-      KNOWLEDGE_BASE_ID            = var.knowledge_base_id
-      EVALUATION_MODEL_ARN         = local.evaluation_model_arn
-      GOLDEN_DATASET_URI           = var.golden_dataset_s3_uri
-      RESULTS_BUCKET               = local.results_bucket_name
-      RESULTS_PREFIX               = var.results_prefix
+      KNOWLEDGE_BASE_ID    = var.knowledge_base_id
+      EVALUATION_MODEL_ARN = local.evaluation_model_arn
+      GOLDEN_DATASET_URI   = var.golden_dataset_s3_uri
+      RESULTS_BUCKET       = local.results_bucket_name
+      RESULTS_PREFIX       = var.results_prefix
       # Threaded into knowledgeBaseConfiguration.retrievalConfiguration so the
       # evaluation retrieves the same number of chunks as an ad-hoc probe.
       # Recorded in each report so a change does not silently move the

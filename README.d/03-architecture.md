@@ -61,7 +61,7 @@ The stack is built so idle cost can be driven down without redesign:
 | Capacity bounds | ASG `min_size` / `max_size` stay small (0–2); desired capacity is ignored after create so scaling is operational, not a Terraform loop. |
 | VPC endpoints vs NAT | Default-on interface endpoints keep routine control-plane and `RetrieveAndGenerate` traffic off the NAT gateway. Disabling an unpublished endpoint (e.g. `bedrock_agent_runtime` in ap-southeast-4) is supported and documented; traffic falls back to NAT. |
 | Pipeline lifecycle | The ingest + evaluate module can be destroyed independently of the documents bucket. SQS, the DLQ, Lambdas, and the state machine leave with it. |
-| No always-on ALB | `sg_alb` exists for a future caller; nothing public is attached by default. |
+| No always-on ALB | `sg_inference_caller` exists for a future caller; nothing public is attached by default. |
 
 Documents, evaluation-result objects and audit records are the durable
 artefacts. Vectors are recomputable; the cluster is deliberately disposable

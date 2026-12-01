@@ -12,23 +12,44 @@ locals {
   llm_port = lookup(local.llm_framework_ports, lower(var.llm_framework), 8000)
 }
 
-# 1. Public ALB Security Group
-module "sg_alb" {
+# 1. Inference-caller Security Group
+#
+# This group serves two independent roles, and only one of them has ever had
+# anything to do with an ALB:
+#
+#   - It is a SOURCE trusted by sg_app on llm_port. Anything carrying this
+#     group may reach the inference port on the app tier. That role is
+#     unrelated to being public or to being an ALB: a public ALB, a Fargate
+#     proxy, a bastion, a Lambda with an ENI, or a temporary test container
+#     placed in the group all qualify.
+#   - It accepts inbound traffic on llm_port from 0.0.0.0/0, which is the
+#     rule a public ALB attached directly would rely on.
+#
+# The two roles are independent. The ingress rule below does NOT create the
+# trust relationship — sg_app grants that by naming this group as a source
+# in its own ingress rule, and it applies whatever the ingress rule here
+# says. Conversely, attaching this group to a private workload (a Fargate
+# proxy, for example) does NOT make that workload internet-facing, because
+# its container listens on a different port than llm_port.
+#
+# Named sg_inference_caller rather than sg_alb so the name reflects the role
+# that matters. A future split — one group for the ALB's own ingress, one
+# for callers of the inference port — would let each be scoped on its own
+# terms without every new workload widening a shared group.
+module "sg_inference_caller" {
   source  = "terraform-aws-modules/security-group/aws"
   version = "5.3.0"
 
-  name        = "${var.project}-${var.environment}-alb-sg"
-  description = "Security group for public ALB"
+  name        = "${var.project}-${var.environment}-inference-caller-sg"
+  description = "Callers of the app-tier inference port"
   vpc_id      = var.vpc_id
 
-  # Note that sg_app lists this security group as a source security group for granting access to the inference port.
-  # Adding sg_alb' to a resource in AWS allows that resource to then access the inference port.  This resource coudl be an ELB, or something else, for testing purposes
   ingress_with_cidr_blocks = [
     {
       from_port   = local.llm_port
       to_port     = local.llm_port
       protocol    = "tcp"
-      description = "Public ingress to ALB (${var.llm_framework})"
+      description = "Inference port ingress (${var.llm_framework})"
       cidr_blocks = "0.0.0.0/0"
     }
   ]
@@ -57,8 +78,8 @@ module "sg_app" {
       from_port                = local.llm_port
       to_port                  = local.llm_port
       protocol                 = "tcp"
-      description              = "ALB to app (${var.llm_framework})"
-      source_security_group_id = module.sg_alb.security_group_id
+      description              = "Inference-caller to app (${var.llm_framework})"
+      source_security_group_id = module.sg_inference_caller.security_group_id
     }
   ]
 

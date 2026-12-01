@@ -49,6 +49,9 @@ For a reader scanning the repository rather than operating it:
 - An evaluation path that loads a JSONL golden dataset, calls
   `RetrieveAndGenerate`, writes timestamped results, and exposes aggregate
   metrics suitable as a regression baseline
+- A content-safety and audit path: a Bedrock guardrail module for input/output
+  sanitisation, and a Firehose-to-S3 audit-log module for retained
+  prompt/response records
 - Operational tooling: root outputs for every day-to-day identifier, a
   read-only verification script, and documented re-evaluate / DLQ replay paths
 
@@ -60,6 +63,14 @@ function is deliberately minimal (token overlap + exact match) so the pipeline
 contract can stabilise before richer evaluation metrics are added. Regional
 endpoint availability is called out where it affects default behaviour
 (notably `bedrock-agent-runtime` in ap-southeast-4).
+
+The audit-log module (bucket plus Firehose stream) is wired into the root and
+provisioned, but nothing produces to it. The guardrail module is wired and
+publishes an immutable version, but nothing calls `ApplyGuardrail` yet. The
+Litellm-Gateway workload exists as an IAM-only module: it defines the two
+roles the proxy will run under, and its configuration secret is provisioned
+(empty, pending population) — the Fargate service and internal load balancer
+are a later pass.
 
 ## What this deploys
 
@@ -75,11 +86,17 @@ endpoint availability is called out where it affects default behaviour
 | Retrieval | `modules/aurora-postgres-bedrock-knowledge-base` | Knowledge Base (RDS backend) plus an S3 data source, optionally scoped to a corpus prefix |
 | Documents | `modules/platform/documents-bucket` | Source documents, deliberately outside the cluster |
 | Evaluation output | `modules/platform/evaluation-results-bucket` | Timestamped JSON evaluation results, separate from the documents corpus |
+| Content safety | `modules/aws_bedrock_guardrail` | Input/output guardrail: content filters, denied topics, PII and regexes, banned words; publishes an immutable version. Wired; no caller yet |
+| Audit log | `modules/platform/audit-log` | Firehose delivery stream plus versioned, retention-controlled S3 bucket for sanitised prompt/response records. Provisioned; no producer yet |
+| Proxy config | `modules/platform/litellm-config-secret` | Secrets Manager container for the LiteLLM configuration and master key. Empty until populated out of band |
+| Proxy IAM | `modules/workloads/litellm-gateway` | Task-execution and task roles for the planned Litellm-Gateway: ECR pull, config secret, `ApplyGuardrail`, Firehose write. Compute arrives in a later pass |
 | Ingest + evaluate | `modules/rag-pipeline` | S3 -> EventBridge -> SQS (+DLQ) -> Step Functions -> evaluate Lambda -> results bucket; a discovery Lambda resolves concurrent-job conflicts |
 | Naming | `modules/platform/private-dns-zone` | Private zone only; the A record is written by instance userdata |
 
-There is **no ALB** here. `alb_security_group_id` is exported for a caller that
-wants to add one.
+There is **no ALB** here. `inference_caller_security_group_id` is exported for
+a caller that wants to add one — a public ALB, a Fargate proxy, or a bastion.
+It is a security group granting access to the app tier's inference port; the
+name reflects the caller role rather than any one device.
 
 ## The RAG data path
 
@@ -128,6 +145,12 @@ flowchart TB
   %% README.d/03-architecture.md. It is drawn as a store either way because
   %% the evaluate Lambda's read is identical.
   Golden["S3 golden dataset"]
+  %% Firehose and the audit bucket are provisioned today, but their producer
+  %% -- a sanitising LLM proxy in front of the inference path -- is not yet
+  %% part of this stack. No edge is drawn into Firehose for that reason,
+  %% because drawing one would be a lie. See README.d/03-architecture.md.
+  Firehose["Firehose delivery stream"]
+  Audit["S3 audit log"]
   UD["S3 userdata"]
   MC["S3 model cache"]
   BK["S3 state backup"]
@@ -166,6 +189,8 @@ flowchart TB
   EvalLambda -->|"GetObject"| Golden
   EvalLambda -->|"RetrieveAndGenerate (via VPCE)"| KB
   EvalLambda -->|"PutObject"| Results
+
+  Firehose -->|"GZIP objects"| Audit
 ```
 
 ## Architecture
@@ -183,24 +208,42 @@ The S3 stores on the right of the diagram are all reached over the S3 gateway
 endpoint, so none of them costs a NAT hop. That includes the pipeline Lambdas'
 traffic: they are VPC-attached and reach S3 by the same route.
 
-Five of those stores are created by this stack — userdata, model cache, state
-backup, documents and evaluation results. The sixth, the golden dataset, is a
-data location rather than necessarily a managed resource: `golden_dataset_s3_uri`
-may point at a prefix of the documents bucket (outside `ingestion_prefix`, which
-the plan-time guard enforces) or at a bucket this stack does not manage at all.
-Either way the evaluate Lambda reads it through the gateway endpoint, and the
-`s3:GetObject` grant is scoped to the single object derived from that URI rather
-than to the bucket.
+Six of those stores are created by this stack — userdata, model cache, state
+backup, documents, evaluation results and the audit log. The seventh, the
+golden dataset, is a data location rather than necessarily a managed resource:
+`golden_dataset_s3_uri` may point at a prefix of the documents bucket (outside
+`ingestion_prefix`, which the plan-time guard enforces) or at a bucket this
+stack does not manage at all. Either way the evaluate Lambda reads it through
+the gateway endpoint, and the `s3:GetObject` grant is scoped to the single
+object derived from that URI rather than to the bucket.
 
 The evaluate Lambda therefore has two S3 dependencies, not one: it reads the
 golden dataset before the first question and writes the report afterwards.
 Neither needs NAT.
 
-`bedrock-agent-runtime:RetrieveAndGenerate` is reached by the evaluate Lambda
-through the `bedrock_agent_runtime` interface endpoint, which is default-on.
-That endpoint is published in ap-northeast-2 and **not** in ap-southeast-4;
-a deployment in a region where it is absent must disable it explicitly and
-accept NAT egress for that call.
+### Audit log
+
+`modules/platform/audit-log` provisions the two resources intended to hold
+sanitised prompt/response records: a Firehose delivery stream and its S3
+destination. Both sit inside the same S3 access path described above — the
+producer puts to Firehose, and Firehose writes to the bucket via its own
+service role — so neither needs a NAT hop.
+
+The **producer is not yet part of this stack**, which is why the diagram shows
+Firehose and the audit bucket as a disconnected pair. When an LLM proxy is
+deployed in front of the inference path, it should run each prompt and
+response through `modules/aws_bedrock_guardrail` and then put the sanitised
+records onto the stream. Until it does, the stream receives no records and its
+delivery metrics are not meaningful.
+
+The stream is configured as **Direct Put**, not Kinesis Streams, because the
+producer will be a Lambda pushing a few records per request. A stream buffer
+would add a shard minimum and a second IAM grant for no throughput gain at
+this volume. There is deliberately no transformation Lambda in the delivery
+path: attaching one would put a second function between PutRecord and the
+bucket, and a failure there lands in the error prefix *after* Firehose has
+acknowledged the record — the producer would see success while the record
+quietly accumulated as failed.
 
 ## Cost controls
 
@@ -213,10 +256,11 @@ The stack is built so idle cost can be driven down without redesign:
 | Capacity bounds | ASG `min_size` / `max_size` stay small (0–2); desired capacity is ignored after create so scaling is operational, not a Terraform loop. |
 | VPC endpoints vs NAT | Default-on interface endpoints keep routine control-plane and `RetrieveAndGenerate` traffic off the NAT gateway. Disabling an unpublished endpoint (e.g. `bedrock_agent_runtime` in ap-southeast-4) is supported and documented; traffic falls back to NAT. |
 | Pipeline lifecycle | The ingest + evaluate module can be destroyed independently of the documents bucket. SQS, the DLQ, Lambdas, and the state machine leave with it. |
-| No always-on ALB | `sg_alb` exists for a future caller; nothing public is attached by default. |
+| No always-on ALB | `sg_inference_caller` exists for a future caller; nothing public is attached by default. |
 
-Documents and evaluation-result objects are the durable artefacts. Vectors are
-recomputable; the cluster is deliberately disposable (`skip_final_snapshot = true`).
+Documents, evaluation-result objects and audit records are the durable
+artefacts. Vectors are recomputable; the cluster is deliberately disposable
+(`skip_final_snapshot = true`).
 
 ## Ingest + evaluate pipeline
 
@@ -340,12 +384,16 @@ All three are uploaded regardless of which is selected, so switching
 └── modules/
     ├── vpc/  vpc-endpoints/  ecr_pull_through/  s3-backup/
     ├── aurora-postgres-bedrock-knowledge-base/
+    ├── aws_bedrock_guardrail/
     ├── rag-pipeline/       # ingest + evaluate (SQS + Lambdas + Step Functions)
     │                       # evaluate/handler.py, templates/*.tftpl
     ├── platform/           # documents-bucket, evaluation-results-bucket,
-    │                       # private-dns-zone, vpc-endpoints-sg
-    └── workloads/ec2-spot-llm-stack/
-                            # asg-spot, security-groups
+    │                       # private-dns-zone, vpc-endpoints-sg, audit-log
+    └── workloads/
+        ├── ec2-spot-llm-stack/
+        │                   # asg-spot, security-groups
+        └── litellm-gateway/
+                            # task-execution + task roles (IAM only today)
 ```
 
 ## Prerequisites
@@ -466,7 +514,7 @@ the plan.
 
 | Default on | Default off |
 |---|---|
-| `s3` (gateway), `ecr_api`, `ecr_dkr`, `ssm`, `ssmmessages`, `logs`, `bedrock_agent_runtime` | `dynamodb`, `ecs`, `ecs_agent`, `ec2`, `ec2messages`, `kms`, `secretsmanager`, `sts`, `monitoring`, `lambda`, `sagemaker_api`, `sagemaker_runtime`, `sagemaker_featurestore_runtime`, `sagemaker_studio`, `bedrock`, `bedrock_runtime`, `bedrock_agent`, `bedrock_mantle`, `bedrock_agentcore` |
+| `s3` (gateway), `ecr_api`, `ecr_dkr`, `ssm`, `ssmmessages`, `logs`, `bedrock_agent_runtime`, `bedrock_runtime` | `dynamodb`, `ecs`, `ecs_agent`, `ec2`, `ec2messages`, `kms`, `secretsmanager`, `sts`, `monitoring`, `lambda`, `kinesis_firehose`, `sagemaker_api`, `sagemaker_runtime`, `sagemaker_featurestore_runtime`, `sagemaker_studio`, `bedrock`, `bedrock_agent`, `bedrock_mantle`, `bedrock_agentcore` |
 
 Three of the default-off entries are not published in `ap-southeast-4`, so
 enabling them fails at apply: `sagemaker_featurestore_runtime`,
@@ -486,6 +534,31 @@ same as the other interface endpoints — 3 AZs × $0.01/AZ-hour. Disabling it
 also disables that saving, which is a deliberate, supported configuration: the
 traffic falls back to NAT and no code change is needed.
 
+`bedrock_runtime` is the endpoint the LLM proxy layer planned in front of the
+inference port uses for `ApplyGuardrail`, and for any direct foundation-model
+call it makes. It is a **different service** from `bedrock_agent_runtime`: the
+latter serves `RetrieveAndGenerate` and the ingestion APIs, the former serves
+`ApplyGuardrail`, `InvokeModel` and `InvokeModelWithResponseStream`. Neither
+endpoint carries the other's operations, and enabling one does not enable the
+other.
+
+This distinction is easy to miss because getting it wrong does not produce an
+error. A guardrail check made with only `bedrock_agent_runtime` enabled still
+succeeds — it simply egresses through NAT — so the mistake shows up only on the
+NAT gateway's byte count and in the fact that the "no NAT on the audit path"
+property is quietly false. Like `bedrock_agent_runtime` it is default-on, and
+a region that does not publish it should disable it explicitly.
+
+`kinesis_firehose` is offered for the audit-log path. `modules/platform/audit-log`
+provisions the delivery stream and its S3 destination today, but the producer —
+a sanitising LLM proxy — is not yet part of this stack, so nothing puts
+records on the stream and the endpoint stays default-off. Turn it on with
+`vpc_endpoints = { kinesis_firehose = true }` when the proxy is deployed; it
+runs inside a private subnet, so without the endpoint its `PutRecord` calls
+egress through NAT. As with every interface endpoint it shares the endpoint
+SG, so a caller whose security group is not registered there will see its
+traffic silently dropped until it is.
+
 The variable is a `map(bool)`, so an environment override must be an HCL object
 expression in quotes:
 
@@ -494,7 +567,7 @@ export TF_VAR_vpc_endpoints='{ sts = true, kms = true, secretsmanager = true }'
 ~~~
 
 There is no "enable only these" mode — the map above yields those three *plus*
-the seven defaults. Turning a default-on endpoint off means naming it explicitly
+the eight defaults. Turning a default-on endpoint off means naming it explicitly
 with `false`. Any tfvars file wins over `TF_VAR`, and the map is replaced
 wholesale rather than merged key by key. Old per-endpoint flags such as
 `TF_VAR_enable_ecr_endpoint` no longer exist and are ignored silently.
@@ -563,7 +636,7 @@ omitted. `terraform.tfvars.example` enumerates the six.
 |---|---|
 | `vpc_id`, `public_subnets`, `private_app_subnets`, `private_db_subnets` | Network identity |
 | `private_route_table_ids` | Gateway endpoint attach targets |
-| `alb_security_group_id`, `app_security_group_id`, `vpc_endpoint_security_group_id` | Security groups |
+| `inference_caller_security_group_id`, `app_security_group_id`, `vpc_endpoint_security_group_id` | Security groups. The first is the group to attach to any workload calling the app tier on `llm_port`; it was `alb_security_group_id` before the rename |
 | `rag_db_security_group_id`, `rag_cluster_endpoint`, `rag_master_secret_arn`, `rag_vector_dimension` | Aurora |
 | `knowledge_base_id`, `knowledge_base_data_source_id` | Bedrock |
 | `rag_pipeline_state_machine_arn` | Target for `aws stepfunctions start-execution` |
@@ -572,6 +645,9 @@ omitted. `terraform.tfvars.example` enumerates the six.
 | `rag_pipeline_dlq_url` | Target for `aws sqs receive-message` when inspecting a parked batch |
 | `documents_bucket_arn`, `documents_bucket_id` | Source corpus |
 | `evaluation_results_bucket_id`, `evaluation_results_bucket_arn` | Results store; `RESULTS_BUCKET` for `scripts/verify_ingestion.sh` |
+| `audit_log_bucket_id`, `audit_log_bucket_arn`, `audit_log_delivery_stream_arn`, `audit_log_delivery_stream_name` | Audit store. The bucket id is what `README.d/14-teardown.md` exports before destroy; the stream ARN is what a future proxy's `firehose:PutRecord` grant must target. Nothing writes to either yet |
+| `guardrail_id`, `guardrail_arn`, `guardrail_effective_version` | Content safety. `guardrail_arn` is the base ARN an IAM policy grants `bedrock:ApplyGuardrail` on; `guardrail_effective_version` is the value a caller passes as a request parameter |
+| `litellm_config_secret_arn`, `litellm_config_secret_name` | The proxy's configuration secret. Provisional and empty — populate it with `aws secretsmanager put-secret-value` before the Fargate service starts |
 | `private_zone_id`, `private_zone_name`, `llm_fqdn` | DNS; `llm_fqdn` is computed, no record is created by the module |
 | `nat_eip`, `nat_eip_allocation_id` | Declared in `eip.tf`, not `outputs.tf` |
 
@@ -609,13 +685,17 @@ aws sqs get-queue-attributes \
 Short summary of the isolation model; detail lives in the security-group and
 endpoint sections.
 
-- **No public application ingress.** The ALB security group is exported but
-  unattached. Instance access is Session Manager only (no port 22).
+- **No public application ingress.** The inference-caller security group is
+  exported but attached to nothing. Instance access is Session Manager only
+  (no port 22).
 - **Private DNS only.** The model endpoint is published in a private Route 53
   zone; there is no public record managed by this stack.
 - **Endpoint-first egress.** ECR, S3, Logs, SSM, and (where published)
-  `bedrock-agent-runtime` prefer VPC endpoints. NAT exists as a controlled
-  fallback, not the default path for those services. Today it is exercised
+  `bedrock-agent-runtime` and `bedrock-runtime` prefer VPC endpoints. The two
+  Bedrock endpoints are separate services: the first serves
+  `RetrieveAndGenerate` and ingestion, the second serves `ApplyGuardrail` and
+  model invocation. NAT exists as a controlled fallback, not the default path
+  for those services. Today it is exercised
   mainly during userdata/bootstrap work on the EC2 inference instances;
   moving inference to Spot ECS or Bedrock would reduce that traffic further.
 - **Separation of corpus and vectors.** The documents bucket sits outside the
@@ -631,24 +711,30 @@ endpoint sections.
 ## Security groups
 
 ~~~text
-0.0.0.0/0 --llm_port--> sg_alb --llm_port--> sg_app --> ASG
-                                                |
-                                                +-> Aurora 5432 (RAG SG source rule)
-                                                +-> endpoints 443 (endpoint SG source rule)
-                                                +-> NAT (fallback when an endpoint is off)
+0.0.0.0/0 --llm_port--> sg_inference_caller --llm_port--> sg_app --> ASG
+                                                              |
+                                                              +-> Aurora 5432 (RAG SG source rule)
+                                                              +-> endpoints 443 (endpoint SG source rule)
+                                                              +-> NAT (fallback when an endpoint is off)
 ~~~
 
-- `sg_alb` allows `0.0.0.0/0` on `llm_port` and is attached to nothing. It
-  exists so a caller adding an ALB inherits a working rule set; until something
-  is attached, no public ingress exists.
-- `sg_app` has exactly one ingress rule, sourced from `sg_alb`. No CIDR
-  ingress.
+- `sg_inference_caller` (formerly `sg_alb`) is attached to nothing. It plays
+  two roles that coincide for a public ALB but are otherwise independent: it
+  accepts `0.0.0.0/0` on `llm_port`, and it is trusted by `sg_app` as a source
+  on that port. Attaching this group to a new workload grants the call without
+  requiring that workload to take inbound traffic — the container listens on
+  its own port, not `llm_port`. Until something is attached, no public ingress
+  exists.
+- `sg_app` has exactly one ingress rule, sourced from `sg_inference_caller`.
+  No CIDR ingress.
 - `sg_app` must be listed in `source_security_group_ids` on the endpoint SG. A
   new workload added without that entry has its endpoint traffic silently
   dropped.
 - The evaluation Lambda also attaches to `sg_app`. Its outbound traffic to S3,
   CloudWatch Logs and `bedrock-agent-runtime:RetrieveAndGenerate` goes through
-  interface and gateway endpoints, all of which are default-on. NAT is only
+  interface and gateway endpoints, all of which are default-on. The same holds
+  for the planned LLM proxy's `bedrock-runtime:ApplyGuardrail` calls, via the
+  `bedrock_runtime` endpoint. NAT is only
   exercised when an endpoint is explicitly disabled, or when a future endpoint
   is added and the corresponding AWS service is not yet published in
   `aws_region`.
@@ -996,6 +1082,38 @@ Richer metrics — LLM-as-judge, faithfulness, context precision, or a RAGAS-sty
 suite — can replace the scoring function without changing the state machine or
 the results-bucket layout.
 
+## Audit log
+
+`modules/platform/audit-log` provisions the two resources intended to hold
+sanitised prompt/response records: a Firehose delivery stream and its S3
+destination. **Nothing in this stack writes to them yet.** The producer is a
+planned sanitising LLM proxy in front of the inference path, which will run
+each prompt and response through the guardrail wired in as `module.guardrail`
+before putting the sanitised record on the stream. Until that proxy exists,
+the stream receives no records and its CloudWatch metrics are not meaningful.
+
+Points an operator should watch when the proxy goes live:
+
+- **Records layout.** Delivered records land GZIP-compressed under
+  `records/year=.../month=.../day=.../hour=.../`. Delivery failures land under
+  `errors/year=.../month=.../day=.../<error-type>/`. When a delivery log line
+  reports a rejected record, the corresponding object is under `errors/` —
+  the cause is almost always a wrong content type or an oversized record, not
+  a bucket-policy change.
+- **Sanitisation is the producer's responsibility.** The module stores what it
+  is given and applies no filtering. If the proxy puts unguarded text on the
+  stream, the "sanitised" qualifier in the bucket's name is false.
+- **Retention.** Default 90 days on live objects and 30 days on noncurrent
+  versions, tunable with `retention_days` on the module call (`null` disables
+  the lifecycle rule entirely).
+- **VPC endpoint.** `kinesis_firehose` is off by default (see
+  `README.d/08-endpoints-and-inputs.md`). Enable it with
+  `vpc_endpoints = { kinesis_firehose = true }` when the proxy is deployed,
+  otherwise its `PutRecord` calls egress through NAT.
+- **Health metric.** `AWS/Firehose` `DeliveryToS3.Success` on the delivery
+  stream name. The module does not provision an alarm on it; add one when the
+  proxy is live and the stream starts carrying traffic.
+
 ## Re-evaluating
 
 The evaluation Lambda can be invoked directly against an existing ingestion
@@ -1112,6 +1230,8 @@ Neuron path is still vLLM so it is also 8000.
 | `avg_token_overlap` is 0.0 with `failed: 0` | The golden dataset had no answer field the handler recognised; see `ANSWER_FIELDS` in `modules/rag-pipeline/evaluate/handler.py` and the `lambda golden dataset` line in section 7 of the verify script |
 | Aggregate shows `total_questions: 0` | A schema mismatch on the golden dataset. The handler now raises rather than writing an empty report |
 | Messages accumulate in the DLQ | The start Lambda is failing on `start_execution`. Check IAM (`states:StartExecution`) and the state-machine definition. Inspect with `aws sqs receive-message --queue-url "$(tofu output -raw rag_pipeline_dlq_url)"` |
+| No records in the audit bucket | Expected: nothing in this stack produces to the audit stream yet. Enable `kinesis_firehose` and deploy the proxy to start populating it |
+| Records land under `errors/` instead of `records/` | Producer sent something S3 rejected: wrong content type, oversized record, or a change to the Firehose role's policy. The error-type sub-prefix names the cause |
 | Changing desired capacity does nothing | Expected; the ASG ignores it after creation |
 | Launch template change has no effect on running instances | Expected; userdata runs once per boot |
 | Cannot SSH | No port 22 ingress; use Session Manager, whose endpoints are listed in `README.d/09-outputs-and-security.md` |
@@ -1144,10 +1264,21 @@ aws s3 sync "s3://$DOCS_BUCKET/"                       ./documents/
 aws s3 sync "s3://$RESULTS_BUCKET/evaluation-results/" ./evaluation-results/
 ~~~
 
-The five S3 buckets (userdata, model cache, state backup, documents,
-evaluation results) do not set `force_destroy = true`, so a non-empty bucket
-causes destroy to fail with a clear error rather than being silently
-emptied — a final guard against the export above being skipped by mistake.
+The six S3 buckets (userdata, model cache, state backup, documents,
+evaluation results, audit log) do not set `force_destroy = true`, so a
+non-empty bucket causes destroy to fail with a clear error rather than being
+silently emptied — a final guard against the export above being skipped by
+mistake.
+
+Once the LLM proxy starts producing records (see `README.d/13-operations.md`),
+the audit bucket becomes compliance-sensitive: emptying it does not merely
+lose audit records, it removes the retention trail. Export it explicitly
+before destroy. The bucket id is a root output, alongside the other two:
+
+~~~bash
+AUDIT_BUCKET=$(tofu output -raw audit_log_bucket_id)
+aws s3 sync "s3://$AUDIT_BUCKET/" ./audit-log/
+~~~
 
 The persistent NAT EIP is released on destroy despite being stable across
 applies. The pull-through secrets are force-deleted by default

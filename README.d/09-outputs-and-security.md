@@ -4,7 +4,7 @@
 |---|---|
 | `vpc_id`, `public_subnets`, `private_app_subnets`, `private_db_subnets` | Network identity |
 | `private_route_table_ids` | Gateway endpoint attach targets |
-| `alb_security_group_id`, `app_security_group_id`, `vpc_endpoint_security_group_id` | Security groups |
+| `inference_caller_security_group_id`, `app_security_group_id`, `vpc_endpoint_security_group_id` | Security groups. The first is the group to attach to any workload calling the app tier on `llm_port`; it was `alb_security_group_id` before the rename |
 | `rag_db_security_group_id`, `rag_cluster_endpoint`, `rag_master_secret_arn`, `rag_vector_dimension` | Aurora |
 | `knowledge_base_id`, `knowledge_base_data_source_id` | Bedrock |
 | `rag_pipeline_state_machine_arn` | Target for `aws stepfunctions start-execution` |
@@ -13,6 +13,9 @@
 | `rag_pipeline_dlq_url` | Target for `aws sqs receive-message` when inspecting a parked batch |
 | `documents_bucket_arn`, `documents_bucket_id` | Source corpus |
 | `evaluation_results_bucket_id`, `evaluation_results_bucket_arn` | Results store; `RESULTS_BUCKET` for `scripts/verify_ingestion.sh` |
+| `audit_log_bucket_id`, `audit_log_bucket_arn`, `audit_log_delivery_stream_arn`, `audit_log_delivery_stream_name` | Audit store. The bucket id is what `README.d/14-teardown.md` exports before destroy; the stream ARN is what a future proxy's `firehose:PutRecord` grant must target. Nothing writes to either yet |
+| `guardrail_id`, `guardrail_arn`, `guardrail_effective_version` | Content safety. `guardrail_arn` is the base ARN an IAM policy grants `bedrock:ApplyGuardrail` on; `guardrail_effective_version` is the value a caller passes as a request parameter |
+| `litellm_config_secret_arn`, `litellm_config_secret_name` | The proxy's configuration secret. Provisional and empty — populate it with `aws secretsmanager put-secret-value` before the Fargate service starts |
 | `private_zone_id`, `private_zone_name`, `llm_fqdn` | DNS; `llm_fqdn` is computed, no record is created by the module |
 | `nat_eip`, `nat_eip_allocation_id` | Declared in `eip.tf`, not `outputs.tf` |
 
@@ -50,13 +53,17 @@ aws sqs get-queue-attributes \
 Short summary of the isolation model; detail lives in the security-group and
 endpoint sections.
 
-- **No public application ingress.** The ALB security group is exported but
-  unattached. Instance access is Session Manager only (no port 22).
+- **No public application ingress.** The inference-caller security group is
+  exported but attached to nothing. Instance access is Session Manager only
+  (no port 22).
 - **Private DNS only.** The model endpoint is published in a private Route 53
   zone; there is no public record managed by this stack.
 - **Endpoint-first egress.** ECR, S3, Logs, SSM, and (where published)
-  `bedrock-agent-runtime` prefer VPC endpoints. NAT exists as a controlled
-  fallback, not the default path for those services. Today it is exercised
+  `bedrock-agent-runtime` and `bedrock-runtime` prefer VPC endpoints. The two
+  Bedrock endpoints are separate services: the first serves
+  `RetrieveAndGenerate` and ingestion, the second serves `ApplyGuardrail` and
+  model invocation. NAT exists as a controlled fallback, not the default path
+  for those services. Today it is exercised
   mainly during userdata/bootstrap work on the EC2 inference instances;
   moving inference to Spot ECS or Bedrock would reduce that traffic further.
 - **Separation of corpus and vectors.** The documents bucket sits outside the
@@ -72,24 +79,30 @@ endpoint sections.
 ## Security groups
 
 ~~~text
-0.0.0.0/0 --llm_port--> sg_alb --llm_port--> sg_app --> ASG
-                                                |
-                                                +-> Aurora 5432 (RAG SG source rule)
-                                                +-> endpoints 443 (endpoint SG source rule)
-                                                +-> NAT (fallback when an endpoint is off)
+0.0.0.0/0 --llm_port--> sg_inference_caller --llm_port--> sg_app --> ASG
+                                                              |
+                                                              +-> Aurora 5432 (RAG SG source rule)
+                                                              +-> endpoints 443 (endpoint SG source rule)
+                                                              +-> NAT (fallback when an endpoint is off)
 ~~~
 
-- `sg_alb` allows `0.0.0.0/0` on `llm_port` and is attached to nothing. It
-  exists so a caller adding an ALB inherits a working rule set; until something
-  is attached, no public ingress exists.
-- `sg_app` has exactly one ingress rule, sourced from `sg_alb`. No CIDR
-  ingress.
+- `sg_inference_caller` (formerly `sg_alb`) is attached to nothing. It plays
+  two roles that coincide for a public ALB but are otherwise independent: it
+  accepts `0.0.0.0/0` on `llm_port`, and it is trusted by `sg_app` as a source
+  on that port. Attaching this group to a new workload grants the call without
+  requiring that workload to take inbound traffic — the container listens on
+  its own port, not `llm_port`. Until something is attached, no public ingress
+  exists.
+- `sg_app` has exactly one ingress rule, sourced from `sg_inference_caller`.
+  No CIDR ingress.
 - `sg_app` must be listed in `source_security_group_ids` on the endpoint SG. A
   new workload added without that entry has its endpoint traffic silently
   dropped.
 - The evaluation Lambda also attaches to `sg_app`. Its outbound traffic to S3,
   CloudWatch Logs and `bedrock-agent-runtime:RetrieveAndGenerate` goes through
-  interface and gateway endpoints, all of which are default-on. NAT is only
+  interface and gateway endpoints, all of which are default-on. The same holds
+  for the planned LLM proxy's `bedrock-runtime:ApplyGuardrail` calls, via the
+  `bedrock_runtime` endpoint. NAT is only
   exercised when an endpoint is explicitly disabled, or when a future endpoint
   is added and the corresponding AWS service is not yet published in
   `aws_region`.

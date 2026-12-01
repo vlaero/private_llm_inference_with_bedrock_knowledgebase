@@ -1,5 +1,6 @@
-output "sg_alb" {
-  value = module.sg_alb
+output "sg_inference_caller" {
+  description = "Inference-caller security group (formerly sg_alb). The full terraform-aws-modules/security-group/aws module object; use .security_group_id for the id."
+  value       = module.sg_inference_caller
 }
 
 output "sg_app" {

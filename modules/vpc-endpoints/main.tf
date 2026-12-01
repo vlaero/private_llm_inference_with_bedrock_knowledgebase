@@ -21,7 +21,7 @@ data "aws_region" "current" {}
 # var.endpoints (root: var.vpc_endpoints).
 #
 # DEFAULT-ON SET: s3, ecr_api, ecr_dkr, ssm, ssmmessages, logs,
-# bedrock_agent_runtime. Everything else is default-off.
+# bedrock_agent_runtime, bedrock_runtime. Everything else is default-off.
 #
 # bedrock_agent_runtime is on by default because the RAG pipeline's evaluate
 # Lambda runs inside a private subnet, and RetrieveAndGenerate would otherwise
@@ -91,6 +91,31 @@ locals {
     # behaviour before this endpoint was defaulted on.
     bedrock_agent_runtime = {
       service         = "bedrock-agent-runtime"
+      type            = "Interface"
+      private_dns     = true
+      default_enabled = true
+    }
+
+    # On by default for the same reason as bedrock_agent_runtime above, and
+    # for the LLM proxy layer planned in front of the inference port:
+    # bedrock-runtime:ApplyGuardrail is the call that sanitises a prompt or a
+    # response before it is audited, and it is a data-plane call on the
+    # bedrock-runtime service.
+    #
+    # The two service names are easy to confuse and neither endpoint carries
+    # the other's operations. bedrock-agent-runtime serves
+    # RetrieveAndGenerate and the ingestion APIs; bedrock-runtime serves
+    # ApplyGuardrail, InvokeModel and InvokeModelWithResponseStream. A proxy
+    # doing guardrail checks with only bedrock_agent_runtime enabled will
+    # work -- the call simply egresses through NAT -- which is what makes the
+    # omission invisible: nothing in IAM or the application logs reports it,
+    # and the "no NAT on the audit path" property is quietly false.
+    #
+    # The same per-region caveat as bedrock_agent_runtime applies. This
+    # endpoint is widely published, but a deployment that fails at apply on
+    # it should disable it explicitly rather than assume regional support.
+    bedrock_runtime = {
+      service         = "bedrock-runtime"
       type            = "Interface"
       private_dns     = true
       default_enabled = true
@@ -237,13 +262,6 @@ locals {
 
     bedrock = {
       service         = "bedrock"
-      type            = "Interface"
-      private_dns     = true
-      default_enabled = false
-    }
-
-    bedrock_runtime = {
-      service         = "bedrock-runtime"
       type            = "Interface"
       private_dns     = true
       default_enabled = false

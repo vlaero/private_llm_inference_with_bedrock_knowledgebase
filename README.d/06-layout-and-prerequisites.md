@@ -17,8 +17,11 @@
     │                       # evaluate/handler.py, templates/*.tftpl
     ├── platform/           # documents-bucket, evaluation-results-bucket,
     │                       # private-dns-zone, vpc-endpoints-sg, audit-log
-    └── workloads/ec2-spot-llm-stack/
-                            # asg-spot, security-groups
+    └── workloads/
+        ├── ec2-spot-llm-stack/
+        │                   # asg-spot, security-groups
+        └── litellm-gateway/
+                            # task-execution + task roles (IAM only today)
 ```
 
 ## Prerequisites

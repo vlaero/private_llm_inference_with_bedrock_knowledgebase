@@ -2,7 +2,7 @@
 
 locals {
   # Intelligent AZ selection
-  azs = var.use_az_count ? data.aws_availability_zones.available.names : var.azs
+  azs       = var.use_az_count ? data.aws_availability_zones.available.names : var.azs
   final_azs = slice(local.azs, 0, min(var.az_count, length(local.azs)))
 
   # Validation for whether the DB subnet group can be created. AWS requires a
@@ -77,7 +77,7 @@ module "vpc" {
 
   # === EIP Reuse ===
   reuse_nat_ips       = var.reuse_nat_ips
-  external_nat_ip_ids = var.external_nat_ip_ids 
+  external_nat_ip_ids = var.external_nat_ip_ids
 
   # DNS
   enable_dns_hostnames = true

@@ -64,10 +64,13 @@ contract can stabilise before richer evaluation metrics are added. Regional
 endpoint availability is called out where it affects default behaviour
 (notably `bedrock-agent-runtime` in ap-southeast-4).
 
-The guardrail module and the audit-log module are provisioned, but the
-**LLM proxy that would call the guardrail and write to the audit stream is
-not yet part of this stack**. Until it is, the guardrail exists as a
-publishable policy and the audit bucket stays empty.
+The audit-log module (bucket plus Firehose stream) is wired into the root and
+provisioned, but nothing produces to it. The guardrail module is wired and
+publishes an immutable version, but nothing calls `ApplyGuardrail` yet. The
+Litellm-Gateway workload exists as an IAM-only module: it defines the two
+roles the proxy will run under, and its configuration secret is provisioned
+(empty, pending population) — the Fargate service and internal load balancer
+are a later pass.
 
 ## What this deploys
 
@@ -83,13 +86,17 @@ publishable policy and the audit bucket stays empty.
 | Retrieval | `modules/aurora-postgres-bedrock-knowledge-base` | Knowledge Base (RDS backend) plus an S3 data source, optionally scoped to a corpus prefix |
 | Documents | `modules/platform/documents-bucket` | Source documents, deliberately outside the cluster |
 | Evaluation output | `modules/platform/evaluation-results-bucket` | Timestamped JSON evaluation results, separate from the documents corpus |
-| Content safety | `modules/aws_bedrock_guardrail` | Input/output guardrail: content filters, denied topics, PII and regexes, banned words; publishes an immutable version |
-| Audit log | `modules/platform/audit-log` | Firehose delivery stream plus versioned, retention-controlled S3 bucket for sanitised prompt/response records |
+| Content safety | `modules/aws_bedrock_guardrail` | Input/output guardrail: content filters, denied topics, PII and regexes, banned words; publishes an immutable version. Wired; no caller yet |
+| Audit log | `modules/platform/audit-log` | Firehose delivery stream plus versioned, retention-controlled S3 bucket for sanitised prompt/response records. Provisioned; no producer yet |
+| Proxy config | `modules/platform/litellm-config-secret` | Secrets Manager container for the LiteLLM configuration and master key. Empty until populated out of band |
+| Proxy IAM | `modules/workloads/litellm-gateway` | Task-execution and task roles for the planned Litellm-Gateway: ECR pull, config secret, `ApplyGuardrail`, Firehose write. Compute arrives in a later pass |
 | Ingest + evaluate | `modules/rag-pipeline` | S3 -> EventBridge -> SQS (+DLQ) -> Step Functions -> evaluate Lambda -> results bucket; a discovery Lambda resolves concurrent-job conflicts |
 | Naming | `modules/platform/private-dns-zone` | Private zone only; the A record is written by instance userdata |
 
-There is **no ALB** here. `alb_security_group_id` is exported for a caller that
-wants to add one.
+There is **no ALB** here. `inference_caller_security_group_id` is exported for
+a caller that wants to add one — a public ALB, a Fargate proxy, or a bastion.
+It is a security group granting access to the app tier's inference port; the
+name reflects the caller role rather than any one device.
 
 ## The RAG data path
 

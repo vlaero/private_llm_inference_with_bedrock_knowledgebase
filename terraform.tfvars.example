@@ -132,7 +132,7 @@ golden_dataset_s3_uri = "s3://REPLACE_WITH_GOLDEN_BUCKET/golden/eval.jsonl"
 
 # --- VPC endpoint overrides --------------------------------------------------
 # Default: {} — only the default-on set is created (s3, ecr_api, ecr_dkr, ssm,
-# ssmmessages, logs, bedrock_agent_runtime).
+# ssmmessages, logs, bedrock_agent_runtime, bedrock_runtime).
 #
 # Set keys here to enable extra endpoints on top of the defaults, or to false
 # to disable a default one. The full key list is the catalogue in

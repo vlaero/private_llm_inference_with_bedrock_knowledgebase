@@ -37,7 +37,14 @@ variable "endpoints" {
     enabled by default.
 
     Defaults: s3, ecr_api, ecr_dkr, ssm, ssmmessages, logs,
-    bedrock_agent_runtime = true; everything else = false.
+    bedrock_agent_runtime, bedrock_runtime = true; everything else = false.
+
+    bedrock_runtime is on by default for the LLM proxy layer that is planned
+    in front of the inference port: bedrock-runtime:ApplyGuardrail is a
+    data-plane call on the bedrock-runtime service, not on
+    bedrock-agent-runtime, and disabling it sends every guardrail check
+    through the NAT gateway. That still works, which is why the omission is
+    easy to miss.
 
     bedrock_agent_runtime is on by default so the RAG pipeline's evaluate
     Lambda, which runs in a private subnet, can call

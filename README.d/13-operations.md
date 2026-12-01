@@ -119,9 +119,9 @@ the results-bucket layout.
 sanitised prompt/response records: a Firehose delivery stream and its S3
 destination. **Nothing in this stack writes to them yet.** The producer is a
 planned sanitising LLM proxy in front of the inference path, which will run
-each prompt and response through `modules/aws_bedrock_guardrail` before
-putting the sanitised record on the stream. Until that proxy exists, the
-stream receives no records and its CloudWatch metrics are not meaningful.
+each prompt and response through the guardrail wired in as `module.guardrail`
+before putting the sanitised record on the stream. Until that proxy exists,
+the stream receives no records and its CloudWatch metrics are not meaningful.
 
 Points an operator should watch when the proxy goes live:
 

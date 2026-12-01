@@ -46,8 +46,8 @@ variable "ingestion_prefix" {
 }
 
 variable "enable_s3_trigger" {
-  type        = bool
-  default     = true
+  type    = bool
+  default = true
 }
 
 variable "ingestion_key_suffixes" {
@@ -70,18 +70,18 @@ variable "ingestion_key_suffixes" {
 }
 
 variable "batching_window_seconds" {
-  type        = number
-  default     = 180   # 3 minutes – adjust as needed
+  type    = number
+  default = 180 # 3 minutes – adjust as needed
 }
 
 variable "lambda_batch_size" {
-  type        = number
-  default     = 100
+  type    = number
+  default = 100
 }
 
 variable "name_prefix" {
-  type        = string
-  default     = "rag"
+  type    = string
+  default = "rag"
 }
 
 variable "golden_dataset_s3_uri" {
@@ -90,12 +90,12 @@ variable "golden_dataset_s3_uri" {
 }
 
 variable "knowledge_base_id" {
-  type        = string
+  type = string
 }
 
 # The identifier of the data source that belongs to your Bedrock Knowledge Base
 variable "data_source_id" {
-  type        = string
+  type = string
 }
 
 variable "results_bucket_arn" {

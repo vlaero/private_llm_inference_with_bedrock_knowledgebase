@@ -31,8 +31,7 @@ mistake.
 Once the LLM proxy starts producing records (see `README.d/13-operations.md`),
 the audit bucket becomes compliance-sensitive: emptying it does not merely
 lose audit records, it removes the retention trail. Export it explicitly
-before destroy. The bucket id is a module output today, not yet re-exported
-at the root; add `audit_log_bucket_id` to root `outputs.tf` and use:
+before destroy. The bucket id is a root output, alongside the other two:
 
 ~~~bash
 AUDIT_BUCKET=$(tofu output -raw audit_log_bucket_id)

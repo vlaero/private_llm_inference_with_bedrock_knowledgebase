@@ -24,13 +24,13 @@ variable "github_upstream_registry_url" {
 
 variable "ecr_public_ecr_repository_prefix" {
   type        = string
-  description = "The prefix for the pull-through cache rule (e.g., 'ghcr')"
+  description = "The prefix for the pull-through cache rule for ECR Public (e.g., 'ecr-public')"
   default     = "ecr-public"
 }
 
 variable "ecr_public_upstream_registry_url" {
   type        = string
-  description = "The registry URL to cache (e.g., 'ghcr.io' for github)"
+  description = "The upstream registry to cache for the ECR Public rule (e.g., 'public.ecr.aws'). Anonymous — no credential is required for this rule."
   default     = "public.ecr.aws"
 }
 

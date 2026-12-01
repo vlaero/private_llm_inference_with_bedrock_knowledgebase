@@ -182,7 +182,7 @@ variable "pii_entities" {
     condition = alltrue([
       for p in var.pii_entities : (
         p.input_action == null || contains(["BLOCK", "ANONYMIZE"], p.input_action)
-      ) && (
+        ) && (
         p.output_action == null || contains(["BLOCK", "ANONYMIZE"], p.output_action)
       )
     ])
@@ -224,7 +224,7 @@ variable "regex_entities" {
     condition = alltrue([
       for r in var.regex_entities : (
         r.input_action == null || contains(["BLOCK", "ANONYMIZE"], r.input_action)
-      ) && (
+        ) && (
         r.output_action == null || contains(["BLOCK", "ANONYMIZE"], r.output_action)
       )
     ])

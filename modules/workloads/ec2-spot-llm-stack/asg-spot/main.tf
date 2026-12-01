@@ -25,30 +25,30 @@ locals {
   )
 
   userdata_vars = {
-    s3_bucket             = var.backup_bucket_name
-    model_cache_bucket    = aws_s3_bucket.model_cache.id
-    llm_model             = var.llm_model
-    llm_framework         = var.llm_framework
-    name_prefix           = "${var.project}-${var.environment}-"
-    openclaw_temperature  = var.openclaw_temperature
-    openclaw_max_tokens   = var.openclaw_max_tokens
-    dockerhub_ecr_url     = var.dockerhub_ecr_repository_url
-    github_ecr_url        = var.github_ecr_repository_url
-    ecr_public_ecr_url    = var.ecr_public_ecr_repository_url
+    s3_bucket            = var.backup_bucket_name
+    model_cache_bucket   = aws_s3_bucket.model_cache.id
+    llm_model            = var.llm_model
+    llm_framework        = var.llm_framework
+    name_prefix          = "${var.project}-${var.environment}-"
+    openclaw_temperature = var.openclaw_temperature
+    openclaw_max_tokens  = var.openclaw_max_tokens
+    dockerhub_ecr_url    = var.dockerhub_ecr_repository_url
+    github_ecr_url       = var.github_ecr_repository_url
+    ecr_public_ecr_url   = var.ecr_public_ecr_repository_url
     # variables for volume identification
-    model_volume_size     = var.model_volume_size
-    model_volume_iops     = var.model_volume_iops
+    model_volume_size       = var.model_volume_size
+    model_volume_iops       = var.model_volume_iops
     model_volume_throughput = var.model_volume_throughput
     # # vllm specific vars
-    vllm_quantization     = var.vllm_quantization
-    vllm_dtype            = var.vllm_dtype
-    vllm_kv_cache_dtype   = var.vllm_kv_cache_dtype
-    vllm_enforce_eager    = var.vllm_enforce_eager
+    vllm_quantization   = var.vllm_quantization
+    vllm_dtype          = var.vllm_dtype
+    vllm_kv_cache_dtype = var.vllm_kv_cache_dtype
+    vllm_enforce_eager  = var.vllm_enforce_eager
     # # neuron tensor parallel (used by userdata-vllm-neuron.sh)
     tensor_parallel_override = var.tensor_parallel_override
     # # private DNS record creation (used by workload userdata)
-    fqdn                  = var.fqdn
-    route53_zone_id       = var.route53_zone_id
+    fqdn            = var.fqdn
+    route53_zone_id = var.route53_zone_id
   }
 
   # Render each userdata script once, here rather than in the aws_s3_object
@@ -72,7 +72,7 @@ resource "aws_s3_bucket" "userdata" {
 }
 
 resource "aws_s3_bucket_public_access_block" "userdata" {
-  bucket = aws_s3_bucket.userdata.id
+  bucket                  = aws_s3_bucket.userdata.id
   block_public_acls       = true
   block_public_policy     = true
   ignore_public_acls      = true
@@ -111,7 +111,7 @@ resource "aws_s3_bucket" "model_cache" {
 }
 
 resource "aws_s3_bucket_public_access_block" "model_cache" {
-  bucket = aws_s3_bucket.model_cache.id
+  bucket                  = aws_s3_bucket.model_cache.id
   block_public_acls       = true
   block_public_policy     = true
   ignore_public_acls      = true
@@ -173,8 +173,8 @@ resource "aws_iam_role" "spot" {
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
-      Action = "sts:AssumeRole"
-      Effect = "Allow"
+      Action    = "sts:AssumeRole"
+      Effect    = "Allow"
       Principal = { Service = "ec2.amazonaws.com" }
     }]
   })
@@ -251,8 +251,8 @@ resource "aws_iam_role_policy" "userdata_s3_read" {
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
-      Effect = "Allow"
-      Action = ["s3:GetObject"]
+      Effect   = "Allow"
+      Action   = ["s3:GetObject"]
       Resource = ["${aws_s3_bucket.userdata.arn}/*"]
     }]
   })
@@ -267,13 +267,13 @@ resource "aws_iam_role_policy" "asg_ecr_pull_through" {
     Version = "2012-10-17"
     Statement = [
       {
-        Sid = "ECRAuthToken"
-        Effect = "Allow"
-        Action = "ecr:GetAuthorizationToken"
+        Sid      = "ECRAuthToken"
+        Effect   = "Allow"
+        Action   = "ecr:GetAuthorizationToken"
         Resource = "*"
       },
       {
-        Sid = "ECRPullAndCachePermissions"
+        Sid    = "ECRPullAndCachePermissions"
         Effect = "Allow"
         Action = [
           "ecr:BatchGetImage",
@@ -396,10 +396,10 @@ resource "aws_launch_template" "spot" {
   ))
 
   metadata_options {
-    http_tokens               = "required"
-    http_endpoint             = "enabled"
+    http_tokens                 = "required"
+    http_endpoint               = "enabled"
     http_put_response_hop_limit = 2
-    instance_metadata_tags    = "enabled"
+    instance_metadata_tags      = "enabled"
   }
 
   tags = merge(var.tags, {

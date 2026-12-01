@@ -6,7 +6,7 @@ the plan.
 
 | Default on | Default off |
 |---|---|
-| `s3` (gateway), `ecr_api`, `ecr_dkr`, `ssm`, `ssmmessages`, `logs`, `bedrock_agent_runtime` | `dynamodb`, `ecs`, `ecs_agent`, `ec2`, `ec2messages`, `kms`, `secretsmanager`, `sts`, `monitoring`, `lambda`, `kinesis_firehose`, `sagemaker_api`, `sagemaker_runtime`, `sagemaker_featurestore_runtime`, `sagemaker_studio`, `bedrock`, `bedrock_runtime`, `bedrock_agent`, `bedrock_mantle`, `bedrock_agentcore` |
+| `s3` (gateway), `ecr_api`, `ecr_dkr`, `ssm`, `ssmmessages`, `logs`, `bedrock_agent_runtime`, `bedrock_runtime` | `dynamodb`, `ecs`, `ecs_agent`, `ec2`, `ec2messages`, `kms`, `secretsmanager`, `sts`, `monitoring`, `lambda`, `kinesis_firehose`, `sagemaker_api`, `sagemaker_runtime`, `sagemaker_featurestore_runtime`, `sagemaker_studio`, `bedrock`, `bedrock_agent`, `bedrock_mantle`, `bedrock_agentcore` |
 
 Three of the default-off entries are not published in `ap-southeast-4`, so
 enabling them fails at apply: `sagemaker_featurestore_runtime`,
@@ -26,6 +26,21 @@ same as the other interface endpoints — 3 AZs × $0.01/AZ-hour. Disabling it
 also disables that saving, which is a deliberate, supported configuration: the
 traffic falls back to NAT and no code change is needed.
 
+`bedrock_runtime` is the endpoint the LLM proxy layer planned in front of the
+inference port uses for `ApplyGuardrail`, and for any direct foundation-model
+call it makes. It is a **different service** from `bedrock_agent_runtime`: the
+latter serves `RetrieveAndGenerate` and the ingestion APIs, the former serves
+`ApplyGuardrail`, `InvokeModel` and `InvokeModelWithResponseStream`. Neither
+endpoint carries the other's operations, and enabling one does not enable the
+other.
+
+This distinction is easy to miss because getting it wrong does not produce an
+error. A guardrail check made with only `bedrock_agent_runtime` enabled still
+succeeds — it simply egresses through NAT — so the mistake shows up only on the
+NAT gateway's byte count and in the fact that the "no NAT on the audit path"
+property is quietly false. Like `bedrock_agent_runtime` it is default-on, and
+a region that does not publish it should disable it explicitly.
+
 `kinesis_firehose` is offered for the audit-log path. `modules/platform/audit-log`
 provisions the delivery stream and its S3 destination today, but the producer —
 a sanitising LLM proxy — is not yet part of this stack, so nothing puts
@@ -44,7 +59,7 @@ export TF_VAR_vpc_endpoints='{ sts = true, kms = true, secretsmanager = true }'
 ~~~
 
 There is no "enable only these" mode — the map above yields those three *plus*
-the seven defaults. Turning a default-on endpoint off means naming it explicitly
+the eight defaults. Turning a default-on endpoint off means naming it explicitly
 with `false`. Any tfvars file wins over `TF_VAR`, and the map is replaced
 wholesale rather than merged key by key. Old per-endpoint flags such as
 `TF_VAR_enable_ecr_endpoint` no longer exist and are ignored silently.
