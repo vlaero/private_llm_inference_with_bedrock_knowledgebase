@@ -1,3 +1,4 @@
+# platform/litellm-config-secret/variables.tf
 
 variable "project" {
   description = "Project name"

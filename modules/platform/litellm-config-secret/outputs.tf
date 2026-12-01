@@ -1,3 +1,4 @@
+# platform/litellm-config-secret/outputs.tf
 
 output "secret_arn" {
   description = "ARN of the configuration secret. Pass to modules/workloads/litellm-gateway as config_secret_arn; that module scopes the task execution role's secretsmanager:GetSecretValue to exactly this ARN."
