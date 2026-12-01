@@ -79,7 +79,7 @@ expression in quotes:
 export TF_VAR_vpc_endpoints='{ sts = true, kms = true }'
 ~~~
 
-There is no "enable only these" mode — the map above yields those three *plus*
+There is no "enable only these" mode — the map above yields those two *plus*
 the ten defaults. Turning a default-on endpoint off means naming it explicitly
 with `false`. Any tfvars file wins over `TF_VAR`, and the map is replaced
 wholesale rather than merged key by key. Old per-endpoint flags such as

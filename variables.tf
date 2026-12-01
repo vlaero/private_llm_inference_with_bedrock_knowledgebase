@@ -54,14 +54,16 @@ variable "single_nat_gateway" {
 #
 #   vpc_endpoints = { bedrock_agent_runtime = false }
 #
-# Example:
+# Example — endpoints that are still default-off. Do not list an endpoint that
+# is already default-on (secretsmanager, bedrock_runtime, kinesis_firehose and
+# the six originals): it is created whether or not it appears here, so listing
+# it reads as though this map controlled it.
+#
 #   vpc_endpoints = {
-#     sts             = true
-#     kms             = true
-#     secretsmanager  = true
-#     bedrock_runtime = true
-#     monitoring      = true
-#     sagemaker_api   = true
+#     sts           = true
+#     kms           = true
+#     monitoring    = true
+#     sagemaker_api = true
 #   }
 # Keys unavailable in ap-southeast-4 (will fail at apply if enabled):
 # sagemaker_featurestore_runtime, bedrock_agent, bedrock_agent_runtime,

@@ -80,7 +80,7 @@ are a later pass.
 | Egress | `modules/vpc-endpoints`, `modules/platform/vpc-endpoints-sg` | Gateway + interface endpoints from a catalogue; shared endpoint SG |
 | Image supply | `modules/ecr_pull_through` | Docker Hub, GHCR and ECR Public caches; credentials in Secrets Manager |
 | Compute | `modules/workloads/ec2-spot-llm-stack/asg-spot` | Launch template, ASG, IAM, userdata and model cache buckets |
-| Security groups | `modules/workloads/ec2-spot-llm-stack/security-groups` | ALB SG (unattached) and app SG; derives the listening port |
+| Security groups | `modules/workloads/ec2-spot-llm-stack/security-groups` | Inference-caller SG (attached to nothing) and app SG; derives the listening port |
 | State | `modules/s3-backup` | Instance state backup bucket |
 | RAG store | `modules/aurora-postgres-bedrock-knowledge-base` | Aurora Serverless v2, pgvector, schema bootstrap via RDS Data API |
 | Retrieval | `modules/aurora-postgres-bedrock-knowledge-base` | Knowledge Base (RDS backend) plus an S3 data source, optionally scoped to a corpus prefix |

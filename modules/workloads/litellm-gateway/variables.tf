@@ -80,9 +80,12 @@ variable "guardrail_arn" {
     Null (the default) omits the bedrock:ApplyGuardrail statement entirely.
     That is a deliberate fail-closed default: a proxy with no guardrail
     permission fails its sanitisation step rather than forwarding an
-    unguarded prompt and recording it as audited. Nothing in this stack wires
-    the guardrail module into root yet, so this is null today, and the proxy
-    is not deployable until it is supplied.
+    unguarded prompt and recording it as audited.
+
+    The guardrail is wired at the root as module "guardrail", so supply
+    module.guardrail.guardrail_arn. Omitting it produces a proxy that starts
+    normally and then fails every request at the sanitisation step, which is
+    the intended direction but an easy one to mistake for a broken guardrail.
   EOT
   type        = string
   default     = null

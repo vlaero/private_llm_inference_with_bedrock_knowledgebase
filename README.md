@@ -80,7 +80,7 @@ are a later pass.
 | Egress | `modules/vpc-endpoints`, `modules/platform/vpc-endpoints-sg` | Gateway + interface endpoints from a catalogue; shared endpoint SG |
 | Image supply | `modules/ecr_pull_through` | Docker Hub, GHCR and ECR Public caches; credentials in Secrets Manager |
 | Compute | `modules/workloads/ec2-spot-llm-stack/asg-spot` | Launch template, ASG, IAM, userdata and model cache buckets |
-| Security groups | `modules/workloads/ec2-spot-llm-stack/security-groups` | ALB SG (unattached) and app SG; derives the listening port |
+| Security groups | `modules/workloads/ec2-spot-llm-stack/security-groups` | Inference-caller SG (attached to nothing) and app SG; derives the listening port |
 | State | `modules/s3-backup` | Instance state backup bucket |
 | RAG store | `modules/aurora-postgres-bedrock-knowledge-base` | Aurora Serverless v2, pgvector, schema bootstrap via RDS Data API |
 | Retrieval | `modules/aurora-postgres-bedrock-knowledge-base` | Knowledge Base (RDS backend) plus an S3 data source, optionally scoped to a corpus prefix |
@@ -587,7 +587,7 @@ expression in quotes:
 export TF_VAR_vpc_endpoints='{ sts = true, kms = true }'
 ~~~
 
-There is no "enable only these" mode — the map above yields those three *plus*
+There is no "enable only these" mode — the map above yields those two *plus*
 the ten defaults. Turning a default-on endpoint off means naming it explicitly
 with `false`. Any tfvars file wins over `TF_VAR`, and the map is replaced
 wholesale rather than merged key by key. Old per-endpoint flags such as
@@ -669,6 +669,7 @@ omitted. `terraform.tfvars.example` enumerates the six.
 | `audit_log_bucket_id`, `audit_log_bucket_arn`, `audit_log_delivery_stream_arn`, `audit_log_delivery_stream_name` | Audit store. The bucket id is what `README.d/14-teardown.md` exports before destroy; the stream ARN is what a future proxy's `firehose:PutRecord` grant must target. Nothing writes to either yet |
 | `guardrail_id`, `guardrail_arn`, `guardrail_effective_version` | Content safety. `guardrail_arn` is the base ARN an IAM policy grants `bedrock:ApplyGuardrail` on; `guardrail_effective_version` is the value a caller passes as a request parameter |
 | `litellm_config_secret_arn`, `litellm_config_secret_name` | The proxy's configuration secret. Provisional and empty — populate it with `aws secretsmanager put-secret-value` before the Fargate service starts |
+| `knowledge_base_generation_model_arn` | Generation model resolved from `knowledge_base_evaluation_model_id`. Shared by the evaluate Lambda and the planned proxy so both call `RetrieveAndGenerate` against the same model; a proxy generating with a different one would invalidate the evaluation baseline |
 | `private_zone_id`, `private_zone_name`, `llm_fqdn` | DNS; `llm_fqdn` is computed, no record is created by the module |
 | `nat_eip`, `nat_eip_allocation_id` | Declared in `eip.tf`, not `outputs.tf` |
 
@@ -1254,7 +1255,7 @@ Neuron path is still vLLM so it is also 8000.
 | `avg_token_overlap` is 0.0 with `failed: 0` | The golden dataset had no answer field the handler recognised; see `ANSWER_FIELDS` in `modules/rag-pipeline/evaluate/handler.py` and the `lambda golden dataset` line in section 7 of the verify script |
 | Aggregate shows `total_questions: 0` | A schema mismatch on the golden dataset. The handler now raises rather than writing an empty report |
 | Messages accumulate in the DLQ | The start Lambda is failing on `start_execution`. Check IAM (`states:StartExecution`) and the state-machine definition. Inspect with `aws sqs receive-message --queue-url "$(tofu output -raw rag_pipeline_dlq_url)"` |
-| No records in the audit bucket | Expected: nothing in this stack produces to the audit stream yet. Enable `kinesis_firehose` and deploy the proxy to start populating it |
+| No records in the audit bucket | Expected: nothing in this stack produces to the audit stream yet. `kinesis_firehose` is default-on, so deploying the proxy is the only remaining step |
 | Records land under `errors/` instead of `records/` | Producer sent something S3 rejected: wrong content type, oversized record, or a change to the Firehose role's policy. The error-type sub-prefix names the cause |
 | Changing desired capacity does nothing | Expected; the ASG ignores it after creation |
 | Launch template change has no effect on running instances | Expected; userdata runs once per boot |

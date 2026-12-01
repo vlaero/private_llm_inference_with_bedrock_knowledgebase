@@ -213,12 +213,15 @@ resource "aws_iam_role_policy" "task" {
       # version suffix; the version is a request parameter. Scoping to the
       # version-scoped ARN would deny every call.
       #
-      # Emitted only when guardrail_arn is set. modules/aws_bedrock_guardrail
-      # is not wired into root yet, so this is null today -- which means the
-      # proxy will have NO guardrail permission until that module is called
-      # and its guardrail_arn passed in. That is the fail-closed direction,
-      # and the reason the guardrail must be wired before the service is
-      # deployed rather than after.
+      # Emitted only when guardrail_arn is set, which remains a fail-closed
+      # default: a call that omits the ARN grants no guardrail access at all,
+      # so the proxy fails its sanitisation step rather than forwarding an
+      # unguarded prompt and recording it as audited.
+      #
+      # The guardrail is wired at the root as module "guardrail", so the value
+      # to pass is module.guardrail.guardrail_arn -- the BASE ARN. The version
+      # travels as a request parameter, and scoping this policy to
+      # guardrail_version_arn would deny every call.
       var.guardrail_arn == null ? [] : [
         {
           Sid      = "ApplyGuardrail"

@@ -23,8 +23,6 @@
 # here would grant a principal that already has the identity grant, and would
 # need updating in two places whenever the reader changes.
 
-data "aws_caller_identity" "current" {}
-
 locals {
   # Secrets Manager names accept / _ + = . @ - and cap at 512 characters, so
   # no compaction is needed the way it is for S3 bucket names.
