@@ -16,7 +16,8 @@
     ├── rag-pipeline/       # ingest + evaluate (SQS + Lambdas + Step Functions)
     │                       # evaluate/handler.py, templates/*.tftpl
     ├── platform/           # documents-bucket, evaluation-results-bucket,
-    │                       # private-dns-zone, vpc-endpoints-sg, audit-log
+    │                       # private-dns-zone, vpc-endpoints-sg, audit-log,
+    │                       # litellm-config-secret
     └── workloads/
         ├── ec2-spot-llm-stack/
         │                   # asg-spot, security-groups

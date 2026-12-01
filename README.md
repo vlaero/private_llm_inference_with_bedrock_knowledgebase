@@ -388,7 +388,8 @@ All three are uploaded regardless of which is selected, so switching
     ├── rag-pipeline/       # ingest + evaluate (SQS + Lambdas + Step Functions)
     │                       # evaluate/handler.py, templates/*.tftpl
     ├── platform/           # documents-bucket, evaluation-results-bucket,
-    │                       # private-dns-zone, vpc-endpoints-sg, audit-log
+    │                       # private-dns-zone, vpc-endpoints-sg, audit-log,
+    │                       # litellm-config-secret
     └── workloads/
         ├── ec2-spot-llm-stack/
         │                   # asg-spot, security-groups
@@ -733,11 +734,14 @@ endpoint sections.
 ## Security groups
 
 ~~~text
-0.0.0.0/0 --llm_port--> sg_inference_caller --llm_port--> sg_app --> ASG
-                                                              |
-                                                              +-> Aurora 5432 (RAG SG source rule)
-                                                              +-> endpoints 443 (endpoint SG source rule)
-                                                              +-> NAT (fallback when an endpoint is off)
+0.0.0.0/0 --llm_port--> sg_inference_caller --llm_port--> sg_app
+                                                          (attached to the ASG instances)
+
+Egress from the app tier, each granted by a source rule on the destination:
+
+  -> Aurora 5432       the RAG SG lists sg_app as a source
+  -> endpoints 443     the endpoint SG lists sg_app as a source
+  -> NAT               only when an endpoint is disabled
 ~~~
 
 - `sg_inference_caller` (formerly `sg_alb`) is attached to nothing. It plays

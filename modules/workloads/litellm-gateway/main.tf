@@ -327,6 +327,12 @@ resource "terraform_data" "validate_gateway_iam" {
     model_arns              = var.model_arns
     guardrail_arn           = var.guardrail_arn
     audit_stream_arn        = var.audit_delivery_stream_arn
+    # Included so that the RAG on/off switch always perturbs this resource.
+    # knowledge_base_id is the only input the fifth precondition tests, and a
+    # precondition is evaluated when its resource plans a change: leaving it
+    # out of this map means flipping it to null on an otherwise stable
+    # configuration produces no diff here and the guard may not re-fire.
+    knowledge_base_id = var.knowledge_base_id
   }
 
   lifecycle {
@@ -364,6 +370,23 @@ resource "terraform_data" "validate_gateway_iam" {
         || can(regex("^arn:aws[a-z-]*:firehose:[a-z0-9-]+:[0-9]{12}:deliverystream/.+$", var.audit_delivery_stream_arn))
       )
       error_message = "audit_delivery_stream_arn, when set, must be a Firehose delivery stream ARN (arn:aws:firehose:<region>:<account>:deliverystream/<name>). Pass module.audit_log.delivery_stream_arn."
+    }
+
+    precondition {
+      # RetrieveAndGenerate invokes a generation model on the caller's behalf,
+      # and that invocation is authorised against the MODEL, not the knowledge
+      # base. The KnowledgeBaseRetrieval statement grants bedrock:Retrieve and
+      # bedrock:RetrieveAndGenerate on the KB ARN, which cannot cover the model
+      # underneath it.
+      #
+      # So granting retrieval while model invocation is off produces a RAG
+      # route that authenticates, calls Bedrock, and is denied per request on
+      # the model -- a symptom that reads as a missing knowledge-base grant
+      # rather than a missing model one. Nothing else in this module can grant
+      # that model, which is what makes the combination unsatisfiable rather
+      # than merely risky.
+      condition     = var.knowledge_base_id == null || var.enable_model_invocation
+      error_message = "knowledge_base_id is set while enable_model_invocation = false. RetrieveAndGenerate invokes a generation model that this module can only grant through model_arns, so the RAG route would fail every request with AccessDenied on the model. Either set enable_model_invocation = true and add the generation model to model_arns (module.rag_pipeline.evaluation_model_arn, plus \"arn:aws:bedrock:*::foundation-model/*\" for a cross-region profile), or leave knowledge_base_id null for a self-hosted-only proxy."
     }
   }
 }
