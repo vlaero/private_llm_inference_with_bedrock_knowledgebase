@@ -67,10 +67,11 @@ endpoint availability is called out where it affects default behaviour
 The audit-log module (bucket plus Firehose stream) is wired into the root and
 provisioned, but nothing produces to it. The guardrail module is wired and
 publishes an immutable version, but nothing calls `ApplyGuardrail` yet. The
-Litellm-Gateway workload exists as an IAM-only module: it defines the two
-roles the proxy will run under, and its configuration secret is provisioned
-(empty, pending population) — the Fargate service and internal load balancer
-are a later pass.
+LiteLLM gateway is provisioned end to end — two IAM roles, an internal ALB, a
+Fargate task definition and the service that runs it — behind a configuration
+secret created empty. A plan-time precondition fails the plan until that
+secret holds a value, so `put-secret-value` is a prerequisite of the first
+apply rather than a post-deploy step.
 
 ## What this deploys
 
@@ -89,14 +90,17 @@ are a later pass.
 | Content safety | `modules/aws_bedrock_guardrail` | Input/output guardrail: content filters, denied topics, PII and regexes, banned words; publishes an immutable version. Wired; no caller yet |
 | Audit log | `modules/platform/audit-log` | Firehose delivery stream plus versioned, retention-controlled S3 bucket for sanitised prompt/response records. Provisioned; no producer yet |
 | Proxy config | `modules/platform/litellm-config-secret` | Secrets Manager container for the LiteLLM configuration and master key. Empty until populated out of band |
-| Proxy IAM | `modules/workloads/litellm-gateway` | Task-execution and task roles for the planned Litellm-Gateway: ECR pull, config secret, `ApplyGuardrail`, Firehose write. Compute arrives in a later pass |
+| LLM proxy | `modules/workloads/litellm-gateway` | LiteLLM gateway on Fargate behind an internal ALB: task-execution and task roles, ECR pull, config secret, `ApplyGuardrail`, Firehose write. The ALB carries no ingress until the deployment supplies one |
 | Ingest + evaluate | `modules/rag-pipeline` | S3 -> EventBridge -> SQS (+DLQ) -> Step Functions -> evaluate Lambda -> results bucket; a discovery Lambda resolves concurrent-job conflicts |
 | Naming | `modules/platform/private-dns-zone` | Private zone only; the A record is written by instance userdata |
 
-There is **no ALB** here. `inference_caller_security_group_id` is exported for
-a caller that wants to add one — a public ALB, a Fargate proxy, or a bastion.
-It is a security group granting access to the app tier's inference port; the
-name reflects the caller role rather than any one device.
+There is **no ALB in front of the inference tier**. The only load balancer in
+the stack is the internal one belonging to the LLM proxy, and it terminates
+traffic for the proxy rather than for the vLLM/Ollama instances.
+`inference_caller_security_group_id` is exported for a caller that wants to
+add one — a public ALB, a bastion, a temporary test container. It is a
+security group granting access to the app tier's inference port; the name
+reflects the caller role rather than any one device.
 
 ## The RAG data path
 
@@ -139,16 +143,16 @@ flowchart TB
   ECR["ECR pull-through cache"]
   SM["Secrets Manager - registry credentials"]
   KB["Bedrock Knowledge Base"]
+  Guardrail["Bedrock guardrail"]
   Docs["S3 documents"]
   Results["S3 evaluation results"]
   %% The golden dataset bucket is not necessarily created by this stack; see
   %% README.d/03-architecture.md. It is drawn as a store either way because
   %% the evaluate Lambda's read is identical.
   Golden["S3 golden dataset"]
-  %% Firehose and the audit bucket are provisioned today, but their producer
-  %% -- a sanitising LLM proxy in front of the inference path -- is not yet
-  %% part of this stack. No edge is drawn into Firehose for that reason,
-  %% because drawing one would be a lie. See README.d/03-architecture.md.
+  %% Firehose and the audit bucket are provisioned, and the LLM proxy drawn
+  %% below is their producer: it writes one sanitised record per request. No
+  %% other component writes to the stream. See README.d/03-architecture.md.
   Firehose["Firehose delivery stream"]
   Audit["S3 audit log"]
   UD["S3 userdata"]
@@ -162,6 +166,14 @@ flowchart TB
     SFN["Step Functions ingest-evaluate"]
     DiscLambda["discover-job Lambda"]
     EvalLambda["evaluate Lambda"]
+  end
+
+  %% The proxy runs in the VPC's private app subnets. Drawn as a sibling
+  %% subgraph rather than nested inside VPC, so the task and ALB stay next to
+  %% the ASG and the stores they actually talk to.
+  subgraph Proxy["LLM proxy"]
+    ALB["Internal ALB"]
+    Task["Fargate task - LiteLLM"]
   end
 
   Op -->|"resolve FQDN"| R53
@@ -189,6 +201,13 @@ flowchart TB
   EvalLambda -->|"GetObject"| Golden
   EvalLambda -->|"RetrieveAndGenerate (via VPCE)"| KB
   EvalLambda -->|"PutObject"| Results
+
+  ALB -->|"forward :4000"| Task
+  Task -->|"llm_port"| ASG
+  Task -->|"ApplyGuardrail"| Guardrail
+  Task -->|"RetrieveAndGenerate"| KB
+  Task -->|"PutRecordBatch"| Firehose
+  Task -->|"ECR, secrets, logs 443"| VPCE
 
   Firehose -->|"GZIP objects"| Audit
 ```
@@ -229,21 +248,72 @@ destination. Both sit inside the same S3 access path described above — the
 producer puts to Firehose, and Firehose writes to the bucket via its own
 service role — so neither needs a NAT hop.
 
-The **producer is not yet part of this stack**, which is why the diagram shows
-Firehose and the audit bucket as a disconnected pair. When an LLM proxy is
-deployed in front of the inference path, it should run each prompt and
-response through `modules/aws_bedrock_guardrail` and then put the sanitised
-records onto the stream. Until it does, the stream receives no records and its
-delivery metrics are not meaningful.
+The **producer is the LLM proxy described below**. Every request it serves is
+run through `module.guardrail` on the way in and on the way out, and the
+sanitised pair is written to the stream with `PutRecordBatch` before the
+response is returned. The task role's `firehose:PutRecord` grant is scoped to
+this one stream and nothing else.
 
 The stream is configured as **Direct Put**, not Kinesis Streams, because the
-producer will be a Lambda pushing a few records per request. A stream buffer
-would add a shard minimum and a second IAM grant for no throughput gain at
-this volume. There is deliberately no transformation Lambda in the delivery
+producer is a single Fargate task pushing a few records per request. A stream
+buffer would add a shard minimum and a second IAM grant for no throughput gain
+at this volume. There is deliberately no transformation Lambda in the delivery
 path: attaching one would put a second function between PutRecord and the
 bucket, and a failure there lands in the error prefix *after* Firehose has
 acknowledged the record — the producer would see success while the record
 quietly accumulated as failed.
+
+`audit_write_mode` defaults to `"blocking"`, so a rejected record fails the
+request rather than being dropped. That is the reason `kinesis_firehose` is
+default-on: an audit trail with holes is indistinguishable from a period of no
+traffic, so the write cannot be allowed to depend on whether the NAT gateway
+happens to be healthy.
+
+### LLM proxy
+
+`modules/workloads/litellm-gateway` runs LiteLLM on Fargate behind an
+internal ALB, in the private app subnets. It is the only component in the
+stack that reaches four separate systems in a single request:
+
+    client -> ALB :4000 -> LiteLLM task
+                            |-> app tier, llm_port      self-hosted model
+                            |-> bedrock-runtime         ApplyGuardrail
+                            |-> bedrock-agent-runtime   RetrieveAndGenerate
+                            |-> kinesis-firehose        audit record
+                            |-> ecr_api/dkr, logs, secretsmanager, s3
+
+Everything on that list goes through an interface or gateway endpoint, so a
+request does not touch NAT unless one of those endpoints is explicitly
+disabled. The task's security group is registered on the endpoint SG by the
+root, alongside `sg_app`; a workload omitted from that list has its endpoint
+traffic silently dropped, which presents as an IAM denial rather than a
+network one.
+
+The ALB has **no ingress** until the deployment supplies
+`alb_ingress_cidr_blocks` or `alb_ingress_security_group_ids`. Both default to
+empty because an internal ALB with `0.0.0.0/0` ingress is a public ALB, which
+is the opposite of this stack's design goal. The service will stabilise and
+the target group will go healthy with no ingress at all — health checks come
+from the ALB, not from outside it.
+
+`sg_inference_caller` is deliberately **not** used here. The proxy has its own
+task security group, and the module creates a single directional rule adding
+that group as a source on `sg_app` for `llm_port`. Attaching the shared
+inference-caller group instead would mean the task inherits whatever inbound
+range that group happens to carry.
+
+Configuration is delivered by an entrypoint wrapper. The task execution role
+reads the secret, ECS injects the body as an environment variable, and the
+wrapper writes it to `/tmp`, unsets the variable, then `exec`s LiteLLM so
+signals reach the process directly. The unset is not cosmetic: the config
+carries the proxy master key, and without it the key stays readable from the
+container's process environment for the task's lifetime.
+
+The secret is created empty and populated out of band, and a plan-time
+precondition on `validate_gateway_iam` fails until it holds a value. An empty
+secret produces a task that starts, aborts at config parse, and is rolled back
+by the circuit breaker several minutes later — a failure that costs more and
+names the wrong subsystem.
 
 ## Cost controls
 
@@ -256,7 +326,8 @@ The stack is built so idle cost can be driven down without redesign:
 | Capacity bounds | ASG `min_size` / `max_size` stay small (0–2); desired capacity is ignored after create so scaling is operational, not a Terraform loop. |
 | VPC endpoints vs NAT | Default-on interface endpoints keep routine control-plane and `RetrieveAndGenerate` traffic off the NAT gateway. Disabling an unpublished endpoint (e.g. `bedrock_agent_runtime` in ap-southeast-4) is supported and documented; traffic falls back to NAT. |
 | Pipeline lifecycle | The ingest + evaluate module can be destroyed independently of the documents bucket. SQS, the DLQ, Lambdas, and the state machine leave with it. |
-| No always-on ALB | `sg_inference_caller` exists for a future caller; nothing public is attached by default. |
+| No always-on public ALB | `sg_inference_caller` exists for a future caller; nothing public is attached by default. The only load balancer in the stack is the LLM proxy's internal ALB, which has no ingress until the deployment supplies one. |
+| Idle profile | Three progressively deeper idle states, from scaling compute to zero through disabling the endpoint fleet and the NAT gateway. Roughly $350/month running down to about $25/month at rest. The staged procedure and its restore ordering are in `README.d/15-idle-and-restore.md`. |
 
 Documents, evaluation-result objects and audit records are the durable
 artefacts. Vectors are recomputable; the cluster is deliberately disposable
@@ -394,7 +465,7 @@ All three are uploaded regardless of which is selected, so switching
         ├── ec2-spot-llm-stack/
         │                   # asg-spot, security-groups
         └── litellm-gateway/
-                            # task-execution + task roles (IAM only today)
+                            # roles, ALB, ECS service, task definition
 ```
 
 ## Prerequisites
@@ -545,7 +616,7 @@ same as the other interface endpoints — 3 AZs × $0.01/AZ-hour. Disabling it
 also disables that saving, which is a deliberate, supported configuration: the
 traffic falls back to NAT and no code change is needed.
 
-`bedrock_runtime` is the endpoint the LLM proxy layer planned in front of the
+`bedrock_runtime` is the endpoint the LLM proxy layer in front of the
 inference port uses for `ApplyGuardrail`, and for any direct foundation-model
 call it makes. It is a **different service** from `bedrock_agent_runtime`: the
 latter serves `RetrieveAndGenerate` and the ingestion APIs, the former serves
@@ -562,8 +633,8 @@ a region that does not publish it should disable it explicitly.
 
 `kinesis_firehose` is default-on for the audit-log path.
 `modules/platform/audit-log` provisions the delivery stream and its S3
-destination; the LitellM proxy layer planned in front of the inference port is
-its producer.
+destination, and the LLM proxy layer in front of the inference port is its
+producer.
 
 The default `audit_write_mode` is `"blocking"`, meaning a failed audit write
 fails the request. Sending that write through NAT would make request success
@@ -576,10 +647,14 @@ cost with `vpc_endpoints = { kinesis_firehose = false }`. As with every
 interface endpoint it shares the endpoint SG, so a caller whose security group
 is not registered there will see its traffic silently dropped until it is.
 
-Ten default-on endpoints at three AZs each is 30 endpoint-AZ-hours per hour,
-about $220/month at $0.01 per AZ-hour. `secretsmanager` and `kinesis_firehose`
-account for about $44/month of that and are both inert until the proxy exists,
-which is why disabling them is documented above rather than discouraged.
+Nine of the ten default-on endpoints are **Interface** endpoints, so at three
+AZs each that is 27 endpoint-AZ-hours per hour — about $197/month at $0.01 per
+AZ-hour. The tenth, `s3`, is a **Gateway** endpoint: it attaches to route
+tables rather than subnets and bills nothing.
+
+`secretsmanager` and `kinesis_firehose` account for about $44/month of that
+and are both inert until the proxy exists, which is why disabling them is
+documented above rather than discouraged.
 
 The variable is a `map(bool)`, so an environment override must be an HCL object
 expression in quotes:
@@ -667,12 +742,16 @@ omitted. `terraform.tfvars.example` enumerates the six.
 | `rag_pipeline_dlq_url` | Target for `aws sqs receive-message` when inspecting a parked batch |
 | `documents_bucket_arn`, `documents_bucket_id` | Source corpus |
 | `evaluation_results_bucket_id`, `evaluation_results_bucket_arn` | Results store; `RESULTS_BUCKET` for `scripts/verify_ingestion.sh` |
-| `audit_log_bucket_id`, `audit_log_bucket_arn`, `audit_log_delivery_stream_arn`, `audit_log_delivery_stream_name` | Audit store. The bucket id is what `README.d/14-teardown.md` exports before destroy; the stream ARN is what a future proxy's `firehose:PutRecord` grant must target. Nothing writes to either yet |
+| `audit_log_bucket_id`, `audit_log_bucket_arn`, `audit_log_delivery_stream_arn`, `audit_log_delivery_stream_name` | Audit store. The bucket id is what `README.d/14-teardown.md` exports before destroy; the stream ARN is what the proxy's `firehose:PutRecord` grant targets. Nothing writes to either until the proxy is deployed, which requires populating its configuration secret |
 | `guardrail_id`, `guardrail_arn`, `guardrail_effective_version` | Content safety. `guardrail_arn` is the base ARN an IAM policy grants `bedrock:ApplyGuardrail` on; `guardrail_effective_version` is the value a caller passes as a request parameter |
 | `litellm_config_secret_arn`, `litellm_config_secret_name` | The proxy's configuration secret. Provisional and empty — populate it with `aws secretsmanager put-secret-value` before the Fargate service starts |
-| `knowledge_base_generation_model_arn` | Generation model resolved from `knowledge_base_evaluation_model_id`. Shared by the evaluate Lambda and the planned proxy so both call `RetrieveAndGenerate` against the same model; a proxy generating with a different one would invalidate the evaluation baseline |
+| `knowledge_base_generation_model_arn` | Generation model resolved from `knowledge_base_evaluation_model_id`. Shared by the evaluate Lambda and the proxy so both call `RetrieveAndGenerate` against the same model; a proxy generating with a different one would invalidate the evaluation baseline |
+| `litellm_alb_dns_name`, `litellm_alb_zone_id` | The proxy's internal ALB. Resolvable only from inside the VPC; the zone id is for a Route 53 alias record |
+| `litellm_service_name` | Target for `aws ecs update-service --force-new-deployment`, which is how you roll the task after a new secret version |
+| `litellm_security_group_id`, `litellm_alb_security_group_id` | Task SG and ALB SG. The second is the group to add ingress to when making the proxy reachable |
 | `private_zone_id`, `private_zone_name`, `llm_fqdn` | DNS; `llm_fqdn` is computed, no record is created by the module |
 | `nat_eip`, `nat_eip_allocation_id` | Declared in `eip.tf`, not `outputs.tf` |
+| `operator_security_group_id` | Declared in `sg_operator.tf`, not `outputs.tf`. Egress-only SG for a CloudShell VPC session; attach it, then grant it ALB ingress via `litellm_alb_ingress_security_group_ids` |
 
 Every identifier an operator needs for day-to-day work is re-exported at the
 root, so no operational task in this document requires `tofu state show`. The
@@ -733,9 +812,15 @@ endpoint sections.
 
 ## Security groups
 
+Two independent paths reach the app tier. Both must be listed: an audit that
+checked only `sg_inference_caller` would miss the proxy, which is the workload
+carrying arbitrary model traffic.
+
 ~~~text
 0.0.0.0/0 --llm_port--> sg_inference_caller --llm_port--> sg_app
                                                           (attached to the ASG instances)
+
+operator --4000/80--> litellm_alb_sg --4000--> sg_proxy --llm_port--> sg_app
 
 Egress from the app tier, each granted by a source rule on the destination:
 
@@ -751,15 +836,32 @@ Egress from the app tier, each granted by a source rule on the destination:
   requiring that workload to take inbound traffic — the container listens on
   its own port, not `llm_port`. Until something is attached, no public ingress
   exists.
-- `sg_app` has exactly one ingress rule, sourced from `sg_inference_caller`.
-  No CIDR ingress.
+- `sg_proxy` is the LiteLLM task's group. It accepts `container_port` (4000)
+  from the proxy's ALB group and nothing else, and
+  `module.litellm_gateway` creates a single ingress rule adding it
+  as a source on `sg_app` for `llm_port`. That rule lives in the gateway module
+  rather than here because this module has no knowledge of the proxy, and
+  adding a variable for a workload it does not own would put the coupling in
+  the wrong place.
+- `sg_operator` (declared in `sg_operator.tf`) is the group for an operator
+  CloudShell VPC session. It has **no ingress** and all egress: the session
+  reaches the CloudShell service through the NAT gateway, and reaches the
+  proxy by being a source on `litellm_alb_sg`. Attaching it therefore grants
+  the ability to call the ALB and nothing else. Its id is the
+  `operator_security_group_id` root output; the two-step attach is documented
+  in `terraform.tfvars.example`. Without it there is no in-VPC path to the
+  ALB at all, because the resolver is a private Route 53 zone.
+- The proxy's own ALB group is separate again, so widening the operator range
+  on that ALB never widens the container that runs the model traffic.
+- `sg_app` therefore has **two** ingress rules on `llm_port`: one from
+  `sg_inference_caller`, one from `sg_proxy`. Neither is a CIDR rule.
 - `sg_app` must be listed in `source_security_group_ids` on the endpoint SG. A
   new workload added without that entry has its endpoint traffic silently
   dropped.
 - The evaluation Lambda also attaches to `sg_app`. Its outbound traffic to S3,
   CloudWatch Logs and `bedrock-agent-runtime:RetrieveAndGenerate` goes through
   interface and gateway endpoints, all of which are default-on. The same holds
-  for the planned LLM proxy's `bedrock-runtime:ApplyGuardrail` calls, via the
+  for the LLM proxy task's `bedrock-runtime:ApplyGuardrail` calls, via the
   `bedrock_runtime` endpoint. NAT is only
   exercised when an endpoint is explicitly disabled, or when a future endpoint
   is added and the corresponding AWS service is not yet published in
@@ -1112,11 +1214,14 @@ the results-bucket layout.
 
 `modules/platform/audit-log` provisions the two resources intended to hold
 sanitised prompt/response records: a Firehose delivery stream and its S3
-destination. **Nothing in this stack writes to them yet.** The producer is a
-planned sanitising LLM proxy in front of the inference path, which will run
-each prompt and response through the guardrail wired in as `module.guardrail`
-before putting the sanitised record on the stream. Until that proxy exists,
-the stream receives no records and its CloudWatch metrics are not meaningful.
+destination. **Nothing in this stack writes to them yet.** The producer is the
+LiteLLM proxy. Its infrastructure is provisioned, but it cannot be applied
+until its configuration secret holds a value — see the `config_secret_version_written`
+precondition on `validate_gateway_iam`. That LiteLLM config is also where the
+Firehose callback belongs: it must run each prompt and response through the
+guardrail wired in as `module.guardrail` before putting the sanitised record on
+the stream. Until that config exists, the stream receives no records and its
+CloudWatch metrics are not meaningful.
 
 Points an operator should watch when the proxy goes live:
 
@@ -1259,7 +1364,7 @@ Neuron path is still vLLM so it is also 8000.
 | `avg_token_overlap` is 0.0 with `failed: 0` | The golden dataset had no answer field the handler recognised; see `ANSWER_FIELDS` in `modules/rag-pipeline/evaluate/handler.py` and the `lambda golden dataset` line in section 7 of the verify script |
 | Aggregate shows `total_questions: 0` | A schema mismatch on the golden dataset. The handler now raises rather than writing an empty report |
 | Messages accumulate in the DLQ | The start Lambda is failing on `start_execution`. Check IAM (`states:StartExecution`) and the state-machine definition. Inspect with `aws sqs receive-message --queue-url "$(tofu output -raw rag_pipeline_dlq_url)"` |
-| No records in the audit bucket | Expected: nothing in this stack produces to the audit stream yet. `kinesis_firehose` is default-on, so deploying the proxy is the only remaining step |
+| No records in the audit bucket | Expected until the proxy is serving traffic. The endpoint, the IAM grant and the delivery stream are all in place; what remains is populating the configuration secret (the `config_secret_version_written` precondition blocks the plan until it holds a value) and adding the Firehose callback to the LiteLLM config |
 | Records land under `errors/` instead of `records/` | Producer sent something S3 rejected: wrong content type, oversized record, or a change to the Firehose role's policy. The error-type sub-prefix names the cause |
 | Changing desired capacity does nothing | Expected; the ASG ignores it after creation |
 | Launch template change has no effect on running instances | Expected; userdata runs once per boot |
@@ -1270,6 +1375,12 @@ Neuron path is still vLLM so it is also 8000.
 | Cluster never reaches the paused state with `min_acus = 0` | Engine version does not support scale-to-zero; the setting is accepted but not honoured |
 
 ## Teardown
+
+Destroy is the last resort, not the only option. If the goal is to stop paying
+rather than to remove the deployment, the staged idle profiles in
+`README.d/15-idle-and-restore.md` take the running cost from about $350/month
+to about $25/month while keeping every durable artefact and every restore path
+intact. Running is a superset of that document's Tier 1.
 
 ~~~bash
 tofu destroy -var-file=dev.tfvars
@@ -1318,4 +1429,250 @@ reuse for a deletion safety net.
 The ingest + evaluate pipeline destroys with the rest of the stack. SQS,
 the DLQ and CloudWatch log groups all go with it; Step Functions executions
 in progress at the time of destroy are terminated.
+
+## Idling and restoring
+
+A default deployment runs at roughly **$350/month**, and around three quarters
+of that is in two line items that have nothing to do with traffic: the
+interface endpoint fleet and the internal ALB. Both bill for existing, not for
+being used.
+
+There are three progressively deeper idle states below. Each trades restore
+time for cost, and none of them touches the durable artefacts: the documents,
+evaluation-results and audit buckets, the Terraform state, and the contents of
+Secrets Manager all survive every tier, including the full destroy described in
+`README.d/14-teardown.md`.
+
+Read the table, then take the shallowest tier that gets you under the target.
+
+### What costs what
+
+Approximate, at the unit rates shown so the arithmetic can be re-derived
+against current pricing for `aws_region`. Prices move, and a decision on the
+last few dollars needs a current number rather than this one.
+
+| Resource | Unit rate | Monthly at defaults |
+|---|---|---|
+| Interface VPC endpoints | $0.01 per endpoint-AZ-hour | **~$175–197** (8–9 × 3 AZs × $0.01 × 730) |
+| NAT gateway | $0.045/hour | ~$33 |
+| Internal ALB | $0.0225/hour | ~$16 |
+| Aurora Serverless v2 | $0.12 per ACU-hour | ~$44 at `min_acus = 0.5` |
+| Spot ASG, one instance | varies by type and Spot price | ~$30–60 |
+| Fargate, two tasks | $0.02048/hour each | ~$30 |
+| Elastic IP, unattached | $0.005/hour | $3.60 |
+| Secrets Manager, three secrets | $0.40 per secret | $1.20 |
+| S3 / ECR / CloudWatch storage | per GB-month | a few dollars |
+
+Nine interface endpoints are on by default. A region that does not publish
+`bedrock_agent_runtime` — ap-southeast-4 is one — runs at eight, which is why
+the range above is $175–197 rather than a single figure.
+
+The S3 endpoint is a **Gateway** endpoint: it attaches to route tables rather
+than subnets and bills nothing. It is never worth idling.
+
+### Tier 1 — compute off
+
+Saves roughly **$110/month**. Restore is two CLI calls and about two minutes.
+
+The ASG and the ECS service both ignore `desired_count` after creation, so
+neither is controlled through Terraform and neither produces a plan diff when
+scaled by hand.
+
+~~~bash
+P=myapp-dev   # <project>-<environment>
+
+# Proxy first, so nothing is forwarding while the model disappears.
+aws ecs update-service \
+  --cluster "$P-litellm-cluster" \
+  --service "$P-litellm-service" \
+  --desired-count 0
+
+# Then the inference instances.
+aws autoscaling set-desired-capacity \
+  --auto-scaling-group-name "$P-spot-asg" \
+  --desired-capacity 0
+
+# And the cluster, via tfvars rather than the API: this one is declarative.
+#   aurora_postgres_min_acus = 0
+tofu apply -var-file=dev.tfvars
+~~~
+
+`min_acus = 0` enables auto-pause. The cluster stops billing for compute after
+`aurora_postgres_seconds_until_auto_pause` (default 300 s) with no connections
+— it does not stop instantly, and the setting is silently not honoured if the
+engine version does not support scale-to-zero. Confirm with
+`aws rds describe-db-clusters` after ten minutes idle rather than assuming it
+from the apply.
+
+**Restore, in this order:**
+
+~~~bash
+P=myapp-dev
+
+# 1. Instances up first. The proxy's readiness probe checks upstream
+#    connectivity, so a proxy started first is marked unhealthy by the target
+#    group and rolled back by the circuit breaker before vLLM is ready.
+aws autoscaling set-desired-capacity \
+  --auto-scaling-group-name "$P-spot-asg" \
+  --desired-capacity 1
+
+# 2. Wait for the model endpoint, not just the instance.
+until curl -sf "http://$(tofu output -raw llm_fqdn):8000/v1/models" >/dev/null; do
+  sleep 15
+done
+
+# 3. Now the proxy.
+aws ecs update-service \
+  --cluster "$P-litellm-cluster" \
+  --service "$P-litellm-service" \
+  --desired-count 2
+~~~
+
+Aurora resumes on the first connection, so there is no third step unless you
+also raised `min_acus`; that is a tfvars edit and an apply.
+
+### Tier 2 — endpoint fleet off
+
+Adds roughly **$175/month** of saving on top of Tier 1. Restore is one apply
+plus a few minutes for the endpoints to provision and their ENIs to register.
+
+~~~hcl
+# In dev.tfvars, on top of the Tier 1 changes.
+
+# The whole map, not just the changed keys. var.vpc_endpoints is replaced
+# wholesale rather than merged, so a partial map silently re-enables everything
+# it does not mention. Leaving only s3 (Gateway, free) keeps every S3 read
+# working; nothing else is in use while the stack is at rest.
+vpc_endpoints = {
+  bedrock_agent_runtime = false   # also required in ap-southeast-4 where running
+  bedrock_runtime       = false
+  ecr_api               = false
+  ecr_dkr               = false
+  ssm                   = false
+  ssmmessages           = false
+  logs                  = false
+  secretsmanager        = false
+  kinesis_firehose      = false
+}
+
+# Nothing should be able to wake the pipeline while it is idled. Without this,
+# a single upload to the documents bucket starts a Step Functions execution
+# that then runs with no endpoints and no `logs` endpoint to record the
+# failure.
+enable_documents_bucket_s3_trigger = false
+~~~
+
+**Before applying**, check nothing is mid-flight:
+
+~~~bash
+aws stepfunctions list-executions \
+  --state-machine-arn "$(tofu output -raw rag_pipeline_state_machine_arn)" \
+  --status-filter RUNNING
+~~~
+
+An execution caught by the endpoint removal falls back to NAT and mostly
+succeeds, but it is tidier to let it finish.
+
+Two capabilities are lost while idled, both by design: Session Manager cannot
+reach an instance (there are none, and `ssm`/`ssmmessages` are off), and any
+Lambda invocation goes unlogged because the `logs` endpoint is disabled rather
+than merely unused.
+
+**Restore:** the reverse. Endpoints first, because the ASG boot pulls images
+through `ecr_api`/`ecr_dkr` and reads userdata from S3; with those endpoints
+absent the boot still works but falls back to NAT, which is both slower and
+exactly the traffic the endpoints exist to avoid.
+
+~~~hcl
+vpc_endpoints = { bedrock_agent_runtime = false }   # ap-southeast-4
+enable_documents_bucket_s3_trigger = true
+~~~
+
+~~~bash
+tofu apply -var-file=dev.tfvars
+# then the Tier 1 restore sequence
+~~~
+
+### Tier 3 — NAT off
+
+Adds about **$29/month net** ($33 saved, $3.60 for the retained address).
+Restore is one apply.
+
+~~~hcl
+enable_nat_gateway = false
+~~~
+
+The Elastic IP survives on purpose — `eip.tf` creates it unconditionally and
+`main.tf` keeps `reuse_nat_ips = true` — because a changing egress address is
+the one thing this stack is built to avoid. An unattached EIP bills a little;
+that is the price of a stable address.
+
+At this point nothing in the VPC has any egress at all: no NAT, no interface
+endpoints. That is fine at rest and deliberate, but it means an instance is
+unreachable for debugging without re-enabling NAT or the SSM endpoints first.
+
+### What is left, and why
+
+At Tier 3 the floor is about **$25/month**: the ALB, the EIP, the secrets and
+the stored objects.
+
+**There is no way to pause the ALB.** It bills for existing, and the only way
+to stop paying is to destroy it. That means destroying
+`module.litellm_gateway` — but that module's security group is referenced by
+`module.vpc_endpoints_sg`, so a targeted destroy has to name both plus
+`module.vpc_endpoints`, and the endpoint SG ends up holding rules that point at
+a group that no longer exists. For $16/month it is not worth the state surgery
+unless the deployment is dormant for months; below that threshold, leave it.
+
+The same reasoning applies to the other near-zero items. The configuration
+secret costs $0.40/month and holds the only copy of the proxy's master key; the
+guardrail versions cost nothing and deleting them would break any caller pinned
+to a version. Neither is worth touching.
+
+### Verifying a restore
+
+~~~bash
+P=myapp-dev
+
+# 1. The ASG has an instance and it reached InService.
+aws autoscaling describe-auto-scaling-groups \
+  --auto-scaling-group-names "$P-spot-asg" \
+  --query 'AutoScalingGroups[0].Instances[].[InstanceId,LifecycleState,HealthStatus]' \
+  --output table
+
+# 2. The model endpoint answers. This is the dependency the proxy waits on.
+curl -s "http://$(tofu output -raw llm_fqdn):8000/v1/models"
+
+# 3. The proxy answers, and its config survived (an empty answer array here
+#    means the config was not loaded, not that the proxy is down).
+curl -s "http://$(tofu output -raw litellm_alb_dns_name)/v1/models" \
+  -H "Authorization: Bearer $LITELLM_MASTER_KEY"
+
+# 4. The pipeline still works end to end.
+KB_ID=$(tofu output -raw knowledge_base_id) \
+DS_ID=$(tofu output -raw knowledge_base_data_source_id) \
+RESULTS_BUCKET=$(tofu output -raw evaluation_results_bucket_id) \
+GOLDEN_DATASET_URI=s3://.../aws_rag_golden_dataset.jsonl \
+./scripts/verify_ingestion.sh
+~~~
+
+### Pitfalls worth knowing
+
+- **`tofu plan` should be empty at each tier once applied.** A non-empty plan
+  after scaling the ASG by hand is expected if `asg_desired_capacity` in tfvars
+  disagrees with reality — but it is ignored, so a diff there means something
+  else changed.
+- **Queued messages outlive the idle.** With the trigger disabled no new
+  messages arrive, and the event source mapping is disabled, so anything
+  already in `ingestion_events` simply sits until restore. It is polled only
+  when the mapping is re-enabled, and the main queue retains for 24 hours.
+- **Auto-pause is not guaranteed by the setting.** It depends on the engine
+  version. An engine without scale-to-zero accepts `min_acus = 0` and never
+  pauses, which reads as "idle but still billing $44".
+- **Spot capacity is not reserved.** A Tier 1 restore re-acquires Spot, and the
+  requested types may be unavailable in the AZs offered at that moment. The ASG
+  retries, but a restore can take longer than two minutes for reasons that have
+  nothing to do with this stack.
+- **Tier 2 disables the endpoint that logs failures.** If you are idling to
+  investigate a problem, fix it first or keep `logs = true`.
 

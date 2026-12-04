@@ -117,11 +117,14 @@ the results-bucket layout.
 
 `modules/platform/audit-log` provisions the two resources intended to hold
 sanitised prompt/response records: a Firehose delivery stream and its S3
-destination. **Nothing in this stack writes to them yet.** The producer is a
-planned sanitising LLM proxy in front of the inference path, which will run
-each prompt and response through the guardrail wired in as `module.guardrail`
-before putting the sanitised record on the stream. Until that proxy exists,
-the stream receives no records and its CloudWatch metrics are not meaningful.
+destination. **Nothing in this stack writes to them yet.** The producer is the
+LiteLLM proxy. Its infrastructure is provisioned, but it cannot be applied
+until its configuration secret holds a value — see the `config_secret_version_written`
+precondition on `validate_gateway_iam`. That LiteLLM config is also where the
+Firehose callback belongs: it must run each prompt and response through the
+guardrail wired in as `module.guardrail` before putting the sanitised record on
+the stream. Until that config exists, the stream receives no records and its
+CloudWatch metrics are not meaningful.
 
 Points an operator should watch when the proxy goes live:
 
@@ -264,7 +267,7 @@ Neuron path is still vLLM so it is also 8000.
 | `avg_token_overlap` is 0.0 with `failed: 0` | The golden dataset had no answer field the handler recognised; see `ANSWER_FIELDS` in `modules/rag-pipeline/evaluate/handler.py` and the `lambda golden dataset` line in section 7 of the verify script |
 | Aggregate shows `total_questions: 0` | A schema mismatch on the golden dataset. The handler now raises rather than writing an empty report |
 | Messages accumulate in the DLQ | The start Lambda is failing on `start_execution`. Check IAM (`states:StartExecution`) and the state-machine definition. Inspect with `aws sqs receive-message --queue-url "$(tofu output -raw rag_pipeline_dlq_url)"` |
-| No records in the audit bucket | Expected: nothing in this stack produces to the audit stream yet. `kinesis_firehose` is default-on, so deploying the proxy is the only remaining step |
+| No records in the audit bucket | Expected until the proxy is serving traffic. The endpoint, the IAM grant and the delivery stream are all in place; what remains is populating the configuration secret (the `config_secret_version_written` precondition blocks the plan until it holds a value) and adding the Firehose callback to the LiteLLM config |
 | Records land under `errors/` instead of `records/` | Producer sent something S3 rejected: wrong content type, oversized record, or a change to the Firehose role's policy. The error-type sub-prefix names the cause |
 | Changing desired capacity does nothing | Expected; the ASG ignores it after creation |
 | Launch template change has no effect on running instances | Expected; userdata runs once per boot |

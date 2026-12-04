@@ -34,21 +34,72 @@ destination. Both sit inside the same S3 access path described above — the
 producer puts to Firehose, and Firehose writes to the bucket via its own
 service role — so neither needs a NAT hop.
 
-The **producer is not yet part of this stack**, which is why the diagram shows
-Firehose and the audit bucket as a disconnected pair. When an LLM proxy is
-deployed in front of the inference path, it should run each prompt and
-response through `modules/aws_bedrock_guardrail` and then put the sanitised
-records onto the stream. Until it does, the stream receives no records and its
-delivery metrics are not meaningful.
+The **producer is the LLM proxy described below**. Every request it serves is
+run through `module.guardrail` on the way in and on the way out, and the
+sanitised pair is written to the stream with `PutRecordBatch` before the
+response is returned. The task role's `firehose:PutRecord` grant is scoped to
+this one stream and nothing else.
 
 The stream is configured as **Direct Put**, not Kinesis Streams, because the
-producer will be a Lambda pushing a few records per request. A stream buffer
-would add a shard minimum and a second IAM grant for no throughput gain at
-this volume. There is deliberately no transformation Lambda in the delivery
+producer is a single Fargate task pushing a few records per request. A stream
+buffer would add a shard minimum and a second IAM grant for no throughput gain
+at this volume. There is deliberately no transformation Lambda in the delivery
 path: attaching one would put a second function between PutRecord and the
 bucket, and a failure there lands in the error prefix *after* Firehose has
 acknowledged the record — the producer would see success while the record
 quietly accumulated as failed.
+
+`audit_write_mode` defaults to `"blocking"`, so a rejected record fails the
+request rather than being dropped. That is the reason `kinesis_firehose` is
+default-on: an audit trail with holes is indistinguishable from a period of no
+traffic, so the write cannot be allowed to depend on whether the NAT gateway
+happens to be healthy.
+
+### LLM proxy
+
+`modules/workloads/litellm-gateway` runs LiteLLM on Fargate behind an
+internal ALB, in the private app subnets. It is the only component in the
+stack that reaches four separate systems in a single request:
+
+    client -> ALB :4000 -> LiteLLM task
+                            |-> app tier, llm_port      self-hosted model
+                            |-> bedrock-runtime         ApplyGuardrail
+                            |-> bedrock-agent-runtime   RetrieveAndGenerate
+                            |-> kinesis-firehose        audit record
+                            |-> ecr_api/dkr, logs, secretsmanager, s3
+
+Everything on that list goes through an interface or gateway endpoint, so a
+request does not touch NAT unless one of those endpoints is explicitly
+disabled. The task's security group is registered on the endpoint SG by the
+root, alongside `sg_app`; a workload omitted from that list has its endpoint
+traffic silently dropped, which presents as an IAM denial rather than a
+network one.
+
+The ALB has **no ingress** until the deployment supplies
+`alb_ingress_cidr_blocks` or `alb_ingress_security_group_ids`. Both default to
+empty because an internal ALB with `0.0.0.0/0` ingress is a public ALB, which
+is the opposite of this stack's design goal. The service will stabilise and
+the target group will go healthy with no ingress at all — health checks come
+from the ALB, not from outside it.
+
+`sg_inference_caller` is deliberately **not** used here. The proxy has its own
+task security group, and the module creates a single directional rule adding
+that group as a source on `sg_app` for `llm_port`. Attaching the shared
+inference-caller group instead would mean the task inherits whatever inbound
+range that group happens to carry.
+
+Configuration is delivered by an entrypoint wrapper. The task execution role
+reads the secret, ECS injects the body as an environment variable, and the
+wrapper writes it to `/tmp`, unsets the variable, then `exec`s LiteLLM so
+signals reach the process directly. The unset is not cosmetic: the config
+carries the proxy master key, and without it the key stays readable from the
+container's process environment for the task's lifetime.
+
+The secret is created empty and populated out of band, and a plan-time
+precondition on `validate_gateway_iam` fails until it holds a value. An empty
+secret produces a task that starts, aborts at config parse, and is rolled back
+by the circuit breaker several minutes later — a failure that costs more and
+names the wrong subsystem.
 
 ## Cost controls
 
@@ -61,7 +112,8 @@ The stack is built so idle cost can be driven down without redesign:
 | Capacity bounds | ASG `min_size` / `max_size` stay small (0–2); desired capacity is ignored after create so scaling is operational, not a Terraform loop. |
 | VPC endpoints vs NAT | Default-on interface endpoints keep routine control-plane and `RetrieveAndGenerate` traffic off the NAT gateway. Disabling an unpublished endpoint (e.g. `bedrock_agent_runtime` in ap-southeast-4) is supported and documented; traffic falls back to NAT. |
 | Pipeline lifecycle | The ingest + evaluate module can be destroyed independently of the documents bucket. SQS, the DLQ, Lambdas, and the state machine leave with it. |
-| No always-on ALB | `sg_inference_caller` exists for a future caller; nothing public is attached by default. |
+| No always-on public ALB | `sg_inference_caller` exists for a future caller; nothing public is attached by default. The only load balancer in the stack is the LLM proxy's internal ALB, which has no ingress until the deployment supplies one. |
+| Idle profile | Three progressively deeper idle states, from scaling compute to zero through disabling the endpoint fleet and the NAT gateway. Roughly $350/month running down to about $25/month at rest. The staged procedure and its restore ordering are in `README.d/15-idle-and-restore.md`. |
 
 Documents, evaluation-result objects and audit records are the durable
 artefacts. Vectors are recomputable; the cluster is deliberately disposable

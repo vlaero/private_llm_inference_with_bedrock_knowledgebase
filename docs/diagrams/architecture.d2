@@ -44,14 +44,21 @@
 # hop, and the s3:GetObject grant is scoped to the single object derived
 # from that URI (local.golden_dataset_arn) rather than to the bucket.
 #
-# The audit path is provisioned but not yet produced. modules/platform/audit-log
-# creates the Firehose delivery stream and the audit bucket, and the
-# Firehose -> audit edge shows their relationship. Nothing is drawn into
-# Firehose from a producer, because the LLM proxy that would write to it is
-# not part of this stack yet -- drawing an edge from something undeployed
-# would misrepresent the system. When the proxy lands, its PutRecord calls
-# will need the kinesis_firehose interface endpoint to stay off NAT; see
-# README.d/08-endpoints-and-inputs.md.
+# The audit path is produced by the LLM proxy drawn below: one sanitised
+# record per request, written with PutRecordBatch. Nothing else writes to the
+# stream. Its PutRecord calls leave through the kinesis_firehose interface
+# endpoint rather than NAT; see README.d/08-endpoints-and-inputs.md.
+#
+# The proxy reaches four separate systems in one request, which is why it has
+# its own subgraph rather than hanging off the app tier:
+#
+#   app tier on llm_port          the self-hosted model it fronts
+#   bedrock-runtime               ApplyGuardrail, on prompts and responses
+#   bedrock-agent-runtime         RetrieveAndGenerate, when it owns retrieval
+#   kinesis-firehose              the audit record
+#
+# Every one of those goes through an interface endpoint, so a request does
+# not touch NAT unless one of them is explicitly disabled.
 #
 # The evaluate Lambda reaches RetrieveAndGenerate over the interface endpoint
 # fleet (vpce), which is default-on for bedrock-agent-runtime. In a region
@@ -97,6 +104,8 @@ sm: "Secrets Manager - registry credentials" {
 
 kb: "Bedrock Knowledge Base"
 
+guardrail: "Bedrock guardrail"
+
 docs: "S3 documents" {
   shape: cylinder
 }
@@ -136,20 +145,32 @@ pipeline: "Ingest + evaluate pipeline" {
   eval_lambda: "evaluate Lambda"
 }
 
+proxy: "LLM proxy" {
+  alb: "Internal ALB"
+  task: "Fargate task - LiteLLM"
+}
+
 # Application tier
+#
+# Container members are referenced by their QUALIFIED path (vpc.asg, not asg).
+# An unqualified reference in an edge creates a NEW top-level node rather than
+# pointing at the one declared inside the container, which is what previously
+# put disconnected duplicates of asg, vpce, aurora, nat and igw along the
+# bottom of the rendered SVG while route53 pointed at the copy. Mermaid allows
+# unqualified references inside a subgraph; D2 does not.
 operator -> route53: "resolve FQDN"
-route53 -> asg: "A record"
-asg -> vpce: "image pull 443"
-vpce -> ecr
+route53 -> vpc.asg: "A record"
+vpc.asg -> vpc.vpce: "image pull 443"
+vpc.vpce -> ecr
 ecr -> sm: "GetSecretValue"
-asg -> aurora: "TCP 5432"
-kb -> aurora: "vectors via Data API"
+vpc.asg -> vpc.aurora: "TCP 5432"
+kb -> vpc.aurora: "vectors via Data API"
 kb -> docs: "read documents"
-asg -> ud: "boot script"
-asg -> mc: "model weights"
-asg -> bk: "instance state"
-asg -> nat: "private egress"
-nat -> igw
+vpc.asg -> ud: "boot script"
+vpc.asg -> mc: "model weights"
+vpc.asg -> bk: "instance state"
+vpc.asg -> vpc.nat: "private egress"
+vpc.nat -> vpc.igw
 
 # Ingest + evaluate pipeline
 docs -> pipeline.sqs: "S3 event via EventBridge"
@@ -164,5 +185,13 @@ pipeline.eval_lambda -> golden: "GetObject"
 pipeline.eval_lambda -> kb: "RetrieveAndGenerate (via VPCE)"
 pipeline.eval_lambda -> results: "PutObject"
 
-# Audit path (provisioned; producer not yet deployed)
+# LLM proxy
+proxy.alb -> proxy.task: "forward :4000"
+proxy.task -> vpc.asg: "llm_port"
+proxy.task -> guardrail: "ApplyGuardrail"
+proxy.task -> kb: "RetrieveAndGenerate"
+proxy.task -> firehose: "PutRecordBatch"
+proxy.task -> vpc.vpce: "ECR, secrets, logs 443"
+
+# Audit path
 firehose -> audit: "GZIP objects"

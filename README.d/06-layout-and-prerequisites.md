@@ -22,7 +22,7 @@
         ├── ec2-spot-llm-stack/
         │                   # asg-spot, security-groups
         └── litellm-gateway/
-                            # task-execution + task roles (IAM only today)
+                            # roles, ALB, ECS service, task definition
 ```
 
 ## Prerequisites

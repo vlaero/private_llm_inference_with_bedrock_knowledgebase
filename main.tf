@@ -55,13 +55,15 @@ module "vpc_endpoints_sg" {
   # dropped, which reads like an IAM problem at the application layer.
   #
   #   sg_app        the LLM instances and the evaluate Lambda
-  #   sg_proxy      the LitellM-Gateway Fargate service, supplied through
-  #                 var.extra_endpoint_source_security_group_ids. Without it
-  #                 ApplyGuardrail and the audit write both egress through NAT
-  #                 rather than failing, so the omission is silent.
+  #   sg_proxy      the LitellM-Gateway Fargate service. Referenced directly
+  #                 because this stack owns it and omitting it produces no
+  #                 error -- ApplyGuardrail and the audit write would simply
+  #                 egress through NAT.
+  #   (via var.extra_endpoint_source_security_group_ids) any further workload
   source_security_group_ids = concat(
     [
       module.security_groups.sg_app.security_group_id,
+      module.litellm_gateway.security_group_id,
     ],
     var.extra_endpoint_source_security_group_ids,
   )
@@ -196,15 +198,15 @@ module "evaluation_results_bucket" {
 
 # Sanitised prompt/response audit log.
 #
-# The bucket and the Firehose delivery stream are provisioned here, but the
-# producer is not: an LLM proxy in front of the inference path is expected to
-# call modules/aws_bedrock_guardrail and then firehose:PutRecord. Until that
-# proxy exists, the stream receives no records and the bucket stays empty.
+# The bucket and the Firehose delivery stream are provisioned here; the
+# producer is module.litellm_gateway, which runs each prompt and response
+# through module.guardrail and then writes with PutRecordBatch. The stream
+# receives no records until the proxy is deployed, which is gated on
+# populating its configuration secret.
 #
-# The producing role's firehose:PutRecord grant belongs to whichever workload
-# owns the proxy, not to this module -- same pattern as
-# bedrock:ApplyGuardrail. modules/platform/audit-log exports
-# delivery_stream_arn for that purpose.
+# The producing role's firehose:PutRecord grant belongs to whomever owns the
+# proxy, not to this module -- same pattern as bedrock:ApplyGuardrail.
+# modules/platform/audit-log exports delivery_stream_arn for that purpose.
 module "audit_log" {
   source = "./modules/platform/audit-log"
 
@@ -219,7 +221,7 @@ module "audit_log" {
 #
 # Wired at the root rather than inside a workload module because the guardrail
 # is a single account-wide resource that more than one caller can reference:
-# the planned LiteLLM proxy applies it to prompts and responses, and a future
+# module.litellm_gateway applies it to prompts and responses, and a future
 # application could pass the same ARN to RetrieveAndGenerate's
 # guardrailConfiguration. guardrail_arn is exported for that purpose.
 #
@@ -298,8 +300,8 @@ module "guardrail" {
 #     --secret-id "$(tofu output -raw litellm_config_secret_arn)" \
 #     --secret-string file://litellm-config.json
 #
-# module.workloads.litellm-gateway takes this ARN as config_secret_arn and
-# scopes the task execution role's secretsmanager:GetSecretValue to it alone.
+# module.litellm_gateway takes this ARN as config_secret_arn and scopes the
+# task execution role's secretsmanager:GetSecretValue to it alone.
 module "litellm_config_secret" {
   source = "./modules/platform/litellm-config-secret"
 
@@ -463,6 +465,81 @@ module "rag_pipeline" {
   vpc_security_group_ids = [module.security_groups.sg_app.security_group_id]
   vpc_id                 = module.vpc.vpc_id
   vpc_subnet_ids         = module.vpc.private_subnets
+
+  tags = var.tags
+}
+
+# LiteLLM proxy gateway.
+#
+# Two IAM roles, an internal ALB, a Fargate task definition and the service
+# that runs it. The ALB has no ingress by default (alb_ingress_cidr_blocks and
+# alb_ingress_security_group_ids both empty), so the proxy is unreachable until
+# the deployment supplies one. That is deliberate: a default of 0.0.0.0/0 would
+# turn a stack whose design goal is "no public application ingress" into one
+# with a public ALB.
+#
+# A plan-time precondition refuses to plan while the configuration secret is
+# empty (config_secret_version_written), so put-secret-value is a prerequisite
+# of the first apply rather than a post-deploy step.
+module "litellm_gateway" {
+  source = "./modules/workloads/litellm-gateway"
+
+  project     = var.project
+  environment = var.environment
+
+  # Required. Scopes ECR pull, its own log group and the config-secret read on
+  # the execution role.
+  config_secret_arn = module.litellm_config_secret.secret_arn
+
+  # Runtime grants. All three come from modules that are already wired.
+  guardrail_arn             = module.guardrail.guardrail_arn
+  audit_delivery_stream_arn = module.audit_log.delivery_stream_arn
+
+  # The proxy owns retrieval, so the knowledge base grant AND the generation
+  # model must both be present: RetrieveAndGenerate authorises the model
+  # underneath the KB separately from the KB itself. The precondition on
+  # validate_gateway_iam rejects the combination where only one of the three
+  # is configured.
+  knowledge_base_id       = module.aurora_postgres_bedrock_knowledge_base.knowledge_base_id
+  enable_model_invocation = true
+  model_arns = [
+    module.rag_pipeline.evaluation_model_arn,
+    # The underlying model in whichever peer region serves a cross-region
+    # inference profile. Cannot be derived from the profile ARN, which is why
+    # the evaluate Lambda's own policy carries the same wildcard for the same
+    # reason. Named explicitly rather than as a default in the module, because
+    # the module cannot know whether the caller is using a cross-region
+    # profile at all.
+    "arn:aws:bedrock:*::foundation-model/*",
+  ]
+
+  # Network placement.
+  vpc_id             = module.vpc.vpc_id
+  private_subnet_ids = module.vpc.private_subnets
+
+  # Upstream. module.security_groups.llm_port derives from llm_framework, so
+  # the proxy and the security-group module cannot disagree about which port
+  # the inference server listens on.
+  upstream_security_group_id = module.security_groups.sg_app.security_group_id
+  upstream_port              = module.security_groups.llm_port
+
+  # Compute. The image is resolved through the pull-through cache rather than
+  # ghcr.io directly: that is what the execution role's ECR grants are scoped
+  # to, and pulling from the cache keeps the layer inside the VPC.
+  container_image = "${module.ecr_cache.github_repository_url}/berriai/litellm:${var.litellm_image_tag}"
+
+  # Gates the task definition on the secret actually holding a value. The
+  # secret is created empty by module.litellm_config_secret and populated out
+  # of band, so without this the service deploys and the circuit breaker rolls
+  # it back several minutes later.
+  config_secret_version_written = module.litellm_config_secret.version_written
+
+  # The ALB has no ingress unless one of these is supplied, and the service
+  # still stabilises and goes healthy without it -- health checks originate
+  # from the ALB, not from outside it. A missing value here therefore produces
+  # a working proxy that nothing can reach.
+  alb_ingress_cidr_blocks        = var.litellm_alb_ingress_cidr_blocks
+  alb_ingress_security_group_ids = var.litellm_alb_ingress_security_group_ids
 
   tags = var.tags
 }

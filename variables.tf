@@ -110,16 +110,17 @@ variable "extra_endpoint_source_security_group_ids" {
     rather than an edit to main.tf, which is the kind of change that gets
     forgotten.
 
-    The planned LitellM proxy is the first expected entry. Without it the
-    proxy's ApplyGuardrail calls and Firehose writes still succeed -- they
-    simply egress through the NAT gateway instead -- so the omission produces
-    no error, only a silent dependency on NAT. That is why the slot exists
-    before the security group does.
+    Use this for any workload beyond the two that main.tf registers directly
+    (sg_app and the LiteLLM proxy's security group). The LiteLLM gateway is
+    NOT to be listed here: main.tf adds it, and supplying it twice produces
+    "source_security_group_ids contains duplicates" from
+    validate_vpc_endpoints_sg at plan time.
 
     Consistent with the module's own validation, entries must be unique: a
     duplicate is rejected at plan time by validate_vpc_endpoints_sg.
 
-    Empty (the default) registers nothing beyond sg_app.
+    Empty (the default) registers nothing beyond what main.tf already lists:
+    sg_app and the LiteLLM proxy's own security group.
   EOT
   type        = list(string)
   default     = []
@@ -304,8 +305,8 @@ variable "asg_desired_capacity" {
         --desired-capacity N \\
         --region <aws_region>
 
-    See README.d/15-idle-and-restore.md for the idle/restore workflow this
-    matters to.
+    Scaling to 0, and restoring afterwards, is the first tier of the idle
+    profile in README.d/15-idle-and-restore.md.
   EOT
   type        = number
   default     = 1
@@ -661,6 +662,36 @@ variable "golden_dataset_s3_uri" {
 }
 
 # ======
+
+variable "litellm_image_tag" {
+  description = <<-EOT
+    Tag of the LiteLLM image to run, resolved through the GHCR pull-through
+    cache as <account>.dkr.ecr.<region>.amazonaws.com/ghcr/berriai/litellm:<tag>.
+
+    Defaults to main-stable. Prefer pinning: this tag moves, so a rebuild can
+    pick up different code with no Terraform diff to review. A digest is
+    better still, if the cache supports it for this repository.
+  EOT
+  type        = string
+  default     = "main-stable"
+
+  validation {
+    condition     = length(trimspace(var.litellm_image_tag)) > 0
+    error_message = "litellm_image_tag must not be empty."
+  }
+}
+
+variable "litellm_alb_ingress_cidr_blocks" {
+  description = "CIDR blocks allowed to reach the proxy's internal ALB. Empty (the default) creates no CIDR ingress, so the ALB is unreachable until something supplies this or litellm_alb_ingress_security_group_ids. A default of 0.0.0.0/0 would make this a public ALB, which is the opposite of the stack's design goal."
+  type        = list(string)
+  default     = []
+}
+
+variable "litellm_alb_ingress_security_group_ids" {
+  description = "Security group ids allowed to reach the proxy's internal ALB. Merged with litellm_alb_ingress_cidr_blocks rather than replacing it."
+  type        = list(string)
+  default     = []
+}
 
 variable "tags" {
   description = "Common tags to apply to all resources"

@@ -13,16 +13,16 @@ flowchart TB
   ECR["ECR pull-through cache"]
   SM["Secrets Manager - registry credentials"]
   KB["Bedrock Knowledge Base"]
+  Guardrail["Bedrock guardrail"]
   Docs["S3 documents"]
   Results["S3 evaluation results"]
   %% The golden dataset bucket is not necessarily created by this stack; see
   %% README.d/03-architecture.md. It is drawn as a store either way because
   %% the evaluate Lambda's read is identical.
   Golden["S3 golden dataset"]
-  %% Firehose and the audit bucket are provisioned today, but their producer
-  %% -- a sanitising LLM proxy in front of the inference path -- is not yet
-  %% part of this stack. No edge is drawn into Firehose for that reason,
-  %% because drawing one would be a lie. See README.d/03-architecture.md.
+  %% Firehose and the audit bucket are provisioned, and the LLM proxy drawn
+  %% below is their producer: it writes one sanitised record per request. No
+  %% other component writes to the stream. See README.d/03-architecture.md.
   Firehose["Firehose delivery stream"]
   Audit["S3 audit log"]
   UD["S3 userdata"]
@@ -36,6 +36,14 @@ flowchart TB
     SFN["Step Functions ingest-evaluate"]
     DiscLambda["discover-job Lambda"]
     EvalLambda["evaluate Lambda"]
+  end
+
+  %% The proxy runs in the VPC's private app subnets. Drawn as a sibling
+  %% subgraph rather than nested inside VPC, so the task and ALB stay next to
+  %% the ASG and the stores they actually talk to.
+  subgraph Proxy["LLM proxy"]
+    ALB["Internal ALB"]
+    Task["Fargate task - LiteLLM"]
   end
 
   Op -->|"resolve FQDN"| R53
@@ -63,5 +71,12 @@ flowchart TB
   EvalLambda -->|"GetObject"| Golden
   EvalLambda -->|"RetrieveAndGenerate (via VPCE)"| KB
   EvalLambda -->|"PutObject"| Results
+
+  ALB -->|"forward :4000"| Task
+  Task -->|"llm_port"| ASG
+  Task -->|"ApplyGuardrail"| Guardrail
+  Task -->|"RetrieveAndGenerate"| KB
+  Task -->|"PutRecordBatch"| Firehose
+  Task -->|"ECR, secrets, logs 443"| VPCE
 
   Firehose -->|"GZIP objects"| Audit

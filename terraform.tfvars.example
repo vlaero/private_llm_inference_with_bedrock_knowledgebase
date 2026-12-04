@@ -248,3 +248,46 @@ golden_dataset_s3_uri = "s3://REPLACE_WITH_GOLDEN_BUCKET/golden/eval.jsonl"
 # The key prefix for evaluation results. Should match the folder object
 # created in the results bucket by modules/platform/evaluation-results-bucket.
 # evaluation_results_bucket_folder = "evaluation-results"
+
+# --- LiteLLM proxy (modules/workloads/litellm-gateway) -----------------------
+# Tag of the LiteLLM image, resolved through the GHCR pull-through cache.
+# Default: "main-stable". That tag moves, so a rebuild can pick up different
+# code with no Terraform diff to review. Fargate does not fall back on
+# architecture: the task definition pins ARM64, so the tag must carry an
+# arm64 variant.
+# litellm_image_tag = "main-stable"
+
+# The ALB has NO ingress by default, so the proxy is unreachable from
+# anywhere, including the VPC. The service still stabilises and the target
+# group goes healthy without it, which makes the omission look like a
+# listener problem.
+#
+# Operator access from a CloudShell VPC session:
+#
+#   1. Apply once. sg_operator is created with no ingress and all egress;
+#      its id is a root output:
+#
+#        tofu output -raw operator_security_group_id
+#
+#   2. Attach that id to a CloudShell VPC environment created in a private
+#      app subnet. Outbound reach to the CloudShell service goes via the NAT
+#      gateway, which single_nat_gateway already provides.
+#
+#   3. Set the line below to that id and apply again. tfvars values are
+#      literals -- they cannot reference the resource -- so this second apply
+#      is what creates the ALB ingress rule. Nothing else needs to change.
+#
+#   4. From the session:
+#
+#        curl -s "http://$(tofu output -raw litellm_alb_dns_name)/v1/models" \
+#          -H "Authorization: Bearer $LITELLM_MASTER_KEY"
+#
+# The DNS name resolves only from inside the VPC, which is why the session
+# needs to be in it.
+#
+# litellm_alb_ingress_security_group_ids = ["sg-<operator_security_group_id>"]
+
+# Or, without the operator SG, widen to the private app subnet range. This
+# depends on CloudShell being placed there by hand rather than on a security
+# group reference, so it is more brittle across drift:
+# litellm_alb_ingress_cidr_blocks = ["10.0.11.0/24", "10.0.12.0/24", "10.0.13.0/24"]

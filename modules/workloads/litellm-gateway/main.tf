@@ -1,15 +1,20 @@
+# workloads/litellm-gateway/main.tf
 #
-# IAM ONLY.
+# The LiteLLM proxy layer: two IAM roles, an internal ALB, an ECS task
+# definition and the Fargate service that runs it (ecs.tf, service.tf,
+# alb.tf).
 #
-# This module creates the two roles the LiteLLM proxy will run under and
-# nothing else. The Fargate service, task definition, target group and
-# internal load balancer are a later pass, and will consume the outputs here.
+# Everything runs in the private app subnets, and the ALB has no ingress by
+# default -- alb_ingress_cidr_blocks and alb_ingress_security_group_ids are
+# both empty -- so the proxy is unreachable until a deployment supplies one.
+# That is deliberate: a default of 0.0.0.0/0 would make this a public ALB in
+# a stack whose design goal is no public application ingress.
 #
-# Splitting IAM out first is deliberate. The policies below are the part that
-# is easy to get subtly wrong and hard to notice afterwards -- a grant that is
-# one ARN too wide still works, so it never surfaces as a failure. Reviewing
-# them against a service that does not exist yet is the cheapest point to do
-# that.
+# The IAM policies are the part that is easy to get subtly wrong and hard to
+# notice afterwards -- a grant that is one ARN too wide still works, so it
+# never surfaces as a failure. The eight preconditions on
+# validate_gateway_iam exist to turn the silent combinations into plan
+# errors.
 #
 # TWO ROLES, NOT ONE.
 #
@@ -27,9 +32,8 @@ data "aws_caller_identity" "current" {}
 data "aws_region" "current" {}
 
 locals {
-  # Overridable, but derived by default. The later task definition will use
-  # the same prefix for the log group, so the logs statement below is scoped
-  # to an ARN that will exist.
+  # Overridable, but derived by default. ecs.tf uses the same prefix for the
+  # log group, so the logs statement below is scoped to an ARN that exists.
   name_prefix = coalesce(
     var.name_prefix,
     "${var.project}-${var.environment}-litellm",
@@ -55,7 +59,8 @@ locals {
     "arn:aws:ecr:${local.region}:${local.account_id}:repository/${prefix}/*"
   ]
 
-  # cloudwatch_logs_options for the later Fargate service will write here.
+  # The awslogs driver in ecs.tf writes here, and ecs.tf creates the group at
+  # exactly this name.
   # The account segment is explicit rather than a wildcard so the statement
   # cannot reach another account's log groups.
   log_group_arn = "arn:aws:logs:${local.region}:${local.account_id}:log-group:/aws/ecs/${local.name_prefix}"
@@ -151,10 +156,10 @@ resource "aws_iam_role_policy" "task_execution" {
           # Scoped to this service's own log group and its streams. The
           # ":*" suffix covers log streams, which is what PutLogEvents needs.
           #
-          # CreateLogGroup is deliberately absent: the later pass should
-          # create the group in Terraform so retention is managed
-          # declaratively, rather than leaving the awslogs driver to create it
-          # with no retention and bill indefinitely.
+          # CreateLogGroup is deliberately absent: ecs.tf creates the group in
+          # Terraform so retention is managed declaratively, rather than
+          # leaving the awslogs driver to create it with no retention and bill
+          # indefinitely.
           Sid    = "WriteOwnLogs"
           Effect = "Allow"
           Action = [
@@ -333,6 +338,19 @@ resource "terraform_data" "validate_gateway_iam" {
     # out of this map means flipping it to null on an otherwise stable
     # configuration produces no diff here and the guard may not re-fire.
     knowledge_base_id = var.knowledge_base_id
+    # Same reasoning for the upstream pair: supplying one without the other
+    # is exactly the misconfiguration the new precondition exists to catch,
+    # and it should re-plan this resource rather than being silent.
+    upstream_security_group_id = var.upstream_security_group_id
+    upstream_port              = var.upstream_port
+    # The compute layer's precondition reads this. Flipping it -- once the
+    # secret is populated -- must re-plan this resource so the guard re-fires.
+    config_secret_version_written = var.config_secret_version_written
+    # ecs.tf looks up an existing cluster through a data source when
+    # create_cluster is false, and needs a name to look it up by. Both are
+    # included so the guard below re-fires when either changes.
+    create_cluster = var.create_cluster
+    cluster_name   = var.cluster_name
   }
 
   lifecycle {
@@ -387,6 +405,36 @@ resource "terraform_data" "validate_gateway_iam" {
       # than merely risky.
       condition     = var.knowledge_base_id == null || var.enable_model_invocation
       error_message = "knowledge_base_id is set while enable_model_invocation = false. RetrieveAndGenerate invokes a generation model that this module can only grant through model_arns, so the RAG route would fail every request with AccessDenied on the model. Either set enable_model_invocation = true and add the generation model to model_arns (module.rag_pipeline.evaluation_model_arn, plus \"arn:aws:bedrock:*::foundation-model/*\" for a cross-region profile), or leave knowledge_base_id null for a self-hosted-only proxy."
+    }
+
+    precondition {
+      # upstream_security_group_id and upstream_port drive a single ingress
+      # rule. Supplying one without the other produces no rule at all, so the
+      # proxy starts, the ALB serves it, and every upstream call is dropped --
+      # with no error at the IAM or SG layer that names the cause.
+      condition = (
+        (var.upstream_security_group_id == null) == (var.upstream_port == null)
+      )
+      error_message = "upstream_security_group_id and upstream_port must be set together or left null together. Setting one without the other creates no ingress rule on the app tier, so the proxy starts and cannot reach the model it is meant to front."
+    }
+
+    precondition {
+      # The config secret is provisioned as a container only, and is populated
+      # out of band. An empty secret produces a task that starts, fails at
+      # config parse, and is rolled back by the circuit breaker -- a failure
+      # that costs minutes and names the wrong subsystem. This moves it to
+      # plan time and names the command.
+      condition     = var.config_secret_version_written
+      error_message = "The LiteLLM configuration secret has no version, so the task would start and fail at config parse. Populate it first: aws secretsmanager put-secret-value --secret-id <name> --secret-string file://litellm-config.yaml (the name is the litellm_config_secret_name root output). See modules/platform/litellm-config-secret for why this is not managed by Terraform."
+    }
+
+    precondition {
+      # data.aws_ecs_cluster.external is only declared when create_cluster is
+      # false, and its cluster_name argument does not accept null. Without
+      # this the failure surfaces from the data source with a message that
+      # names the lookup rather than the variable that needs setting.
+      condition     = var.create_cluster || var.cluster_name != null
+      error_message = "create_cluster = false requires cluster_name. ecs.tf looks the cluster up by name through a data source, so a null name fails there rather than here."
     }
   }
 }

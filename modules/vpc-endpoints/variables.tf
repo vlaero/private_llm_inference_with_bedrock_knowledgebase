@@ -41,7 +41,7 @@ variable "endpoints" {
     kinesis_firehose = true; everything else = false.
 
     secretsmanager and kinesis_firehose are on by default for the LLM proxy
-    layer planned in front of the inference port: the proxy reads its
+    layer in front of the inference port: the proxy reads its
     configuration from Secrets Manager at start and writes sanitised records
     to Firehose with a blocking audit write. Sending either through NAT works,
     which is why the omission is easy to miss -- there is no error, only a
@@ -50,8 +50,8 @@ variable "endpoints" {
 
       endpoints = { secretsmanager = false, kinesis_firehose = false }
 
-    bedrock_runtime is on by default for the LLM proxy layer that is planned
-    in front of the inference port: bedrock-runtime:ApplyGuardrail is a
+    bedrock_runtime is on by default for the LLM proxy layer in front of the
+    inference port: bedrock-runtime:ApplyGuardrail is a
     data-plane call on the bedrock-runtime service, not on
     bedrock-agent-runtime, and disabling it sends every guardrail check
     through the NAT gateway. That still works, which is why the omission is

@@ -19,8 +19,18 @@ variable "source_security_group_ids" {
     endpoints over HTTPS. Each id becomes one ingress rule on the endpoint
     security group.
 
-    Start with the LLM workload's app SG; append the database workload's SG
-    when that module exists. Duplicates are rejected.
+    Every workload that must reach the interface endpoints registers its own
+    security group here. A group omitted from this list has its endpoint
+    traffic silently dropped, which presents as an IAM denial rather than a
+    network one.
+
+    The root currently registers two: sg_app (the inference instances and the
+    evaluate Lambda) and the LiteLLM proxy's task security group. The Aurora
+    group is deliberately NOT registered -- Bedrock reaches the cluster
+    AWS-side through the RDS Data API, so the database has no endpoint traffic
+    of its own.
+
+    Duplicates are rejected.
   EOT
   type        = list(string)
   default     = []

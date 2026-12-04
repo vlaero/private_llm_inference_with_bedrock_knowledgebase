@@ -36,7 +36,7 @@ same as the other interface endpoints — 3 AZs × $0.01/AZ-hour. Disabling it
 also disables that saving, which is a deliberate, supported configuration: the
 traffic falls back to NAT and no code change is needed.
 
-`bedrock_runtime` is the endpoint the LLM proxy layer planned in front of the
+`bedrock_runtime` is the endpoint the LLM proxy layer in front of the
 inference port uses for `ApplyGuardrail`, and for any direct foundation-model
 call it makes. It is a **different service** from `bedrock_agent_runtime`: the
 latter serves `RetrieveAndGenerate` and the ingestion APIs, the former serves
@@ -53,8 +53,8 @@ a region that does not publish it should disable it explicitly.
 
 `kinesis_firehose` is default-on for the audit-log path.
 `modules/platform/audit-log` provisions the delivery stream and its S3
-destination; the LitellM proxy layer planned in front of the inference port is
-its producer.
+destination, and the LLM proxy layer in front of the inference port is its
+producer.
 
 The default `audit_write_mode` is `"blocking"`, meaning a failed audit write
 fails the request. Sending that write through NAT would make request success
@@ -67,10 +67,14 @@ cost with `vpc_endpoints = { kinesis_firehose = false }`. As with every
 interface endpoint it shares the endpoint SG, so a caller whose security group
 is not registered there will see its traffic silently dropped until it is.
 
-Ten default-on endpoints at three AZs each is 30 endpoint-AZ-hours per hour,
-about $220/month at $0.01 per AZ-hour. `secretsmanager` and `kinesis_firehose`
-account for about $44/month of that and are both inert until the proxy exists,
-which is why disabling them is documented above rather than discouraged.
+Nine of the ten default-on endpoints are **Interface** endpoints, so at three
+AZs each that is 27 endpoint-AZ-hours per hour — about $197/month at $0.01 per
+AZ-hour. The tenth, `s3`, is a **Gateway** endpoint: it attaches to route
+tables rather than subnets and bills nothing.
+
+`secretsmanager` and `kinesis_firehose` account for about $44/month of that
+and are both inert until the proxy exists, which is why disabling them is
+documented above rather than discouraged.
 
 The variable is a `map(bool)`, so an environment override must be an HCL object
 expression in quotes:

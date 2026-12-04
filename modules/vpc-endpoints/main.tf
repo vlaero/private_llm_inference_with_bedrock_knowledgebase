@@ -98,7 +98,7 @@ locals {
     }
 
     # On by default for the same reason as bedrock_agent_runtime above, and
-    # for the LLM proxy layer planned in front of the inference port:
+    # for the LLM proxy layer in front of the inference port:
     # bedrock-runtime:ApplyGuardrail is the call that sanitises a prompt or a
     # response before it is audited, and it is a data-plane call on the
     # bedrock-runtime service.

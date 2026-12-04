@@ -51,12 +51,13 @@ output "evaluation_model_arn" {
     unchanged).
 
     Exported so a caller that also invokes this model does not have to
-    re-derive it. The planned LitellM proxy uses it as one of its model_arns:
-    the proxy's RetrieveAndGenerate and this pipeline's must target the same
+    re-derive it. The LitellM proxy uses it as one of its model_arns: the
+    proxy's RetrieveAndGenerate and this pipeline's must target the same
     model, or the evaluation baseline stops describing production.
 
     Re-deriving the ARN at the call site would duplicate the inference-profile
-    prefix detection below and invite exactly the drift this output prevents.
+    prefix detection in main.tf and invite exactly the drift this output
+    prevents.
 
     Note it is the ONE resource named by configuration. A cross-region
     inference profile also needs the underlying foundation-model ARN, which

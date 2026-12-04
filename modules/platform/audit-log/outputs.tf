@@ -1,4 +1,4 @@
-
+# platform/audit-log/outputs.tf
 output "bucket_id" {
   description = "Name of the audit-log bucket. Useful for lifecycle inspection and for scoping a later read-only grant."
   value       = aws_s3_bucket.audit.id

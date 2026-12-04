@@ -13,12 +13,16 @@
 | `rag_pipeline_dlq_url` | Target for `aws sqs receive-message` when inspecting a parked batch |
 | `documents_bucket_arn`, `documents_bucket_id` | Source corpus |
 | `evaluation_results_bucket_id`, `evaluation_results_bucket_arn` | Results store; `RESULTS_BUCKET` for `scripts/verify_ingestion.sh` |
-| `audit_log_bucket_id`, `audit_log_bucket_arn`, `audit_log_delivery_stream_arn`, `audit_log_delivery_stream_name` | Audit store. The bucket id is what `README.d/14-teardown.md` exports before destroy; the stream ARN is what a future proxy's `firehose:PutRecord` grant must target. Nothing writes to either yet |
+| `audit_log_bucket_id`, `audit_log_bucket_arn`, `audit_log_delivery_stream_arn`, `audit_log_delivery_stream_name` | Audit store. The bucket id is what `README.d/14-teardown.md` exports before destroy; the stream ARN is what the proxy's `firehose:PutRecord` grant targets. Nothing writes to either until the proxy is deployed, which requires populating its configuration secret |
 | `guardrail_id`, `guardrail_arn`, `guardrail_effective_version` | Content safety. `guardrail_arn` is the base ARN an IAM policy grants `bedrock:ApplyGuardrail` on; `guardrail_effective_version` is the value a caller passes as a request parameter |
 | `litellm_config_secret_arn`, `litellm_config_secret_name` | The proxy's configuration secret. Provisional and empty — populate it with `aws secretsmanager put-secret-value` before the Fargate service starts |
-| `knowledge_base_generation_model_arn` | Generation model resolved from `knowledge_base_evaluation_model_id`. Shared by the evaluate Lambda and the planned proxy so both call `RetrieveAndGenerate` against the same model; a proxy generating with a different one would invalidate the evaluation baseline |
+| `knowledge_base_generation_model_arn` | Generation model resolved from `knowledge_base_evaluation_model_id`. Shared by the evaluate Lambda and the proxy so both call `RetrieveAndGenerate` against the same model; a proxy generating with a different one would invalidate the evaluation baseline |
+| `litellm_alb_dns_name`, `litellm_alb_zone_id` | The proxy's internal ALB. Resolvable only from inside the VPC; the zone id is for a Route 53 alias record |
+| `litellm_service_name` | Target for `aws ecs update-service --force-new-deployment`, which is how you roll the task after a new secret version |
+| `litellm_security_group_id`, `litellm_alb_security_group_id` | Task SG and ALB SG. The second is the group to add ingress to when making the proxy reachable |
 | `private_zone_id`, `private_zone_name`, `llm_fqdn` | DNS; `llm_fqdn` is computed, no record is created by the module |
 | `nat_eip`, `nat_eip_allocation_id` | Declared in `eip.tf`, not `outputs.tf` |
+| `operator_security_group_id` | Declared in `sg_operator.tf`, not `outputs.tf`. Egress-only SG for a CloudShell VPC session; attach it, then grant it ALB ingress via `litellm_alb_ingress_security_group_ids` |
 
 Every identifier an operator needs for day-to-day work is re-exported at the
 root, so no operational task in this document requires `tofu state show`. The
@@ -79,9 +83,15 @@ endpoint sections.
 
 ## Security groups
 
+Two independent paths reach the app tier. Both must be listed: an audit that
+checked only `sg_inference_caller` would miss the proxy, which is the workload
+carrying arbitrary model traffic.
+
 ~~~text
 0.0.0.0/0 --llm_port--> sg_inference_caller --llm_port--> sg_app
                                                           (attached to the ASG instances)
+
+operator --4000/80--> litellm_alb_sg --4000--> sg_proxy --llm_port--> sg_app
 
 Egress from the app tier, each granted by a source rule on the destination:
 
@@ -97,15 +107,32 @@ Egress from the app tier, each granted by a source rule on the destination:
   requiring that workload to take inbound traffic — the container listens on
   its own port, not `llm_port`. Until something is attached, no public ingress
   exists.
-- `sg_app` has exactly one ingress rule, sourced from `sg_inference_caller`.
-  No CIDR ingress.
+- `sg_proxy` is the LiteLLM task's group. It accepts `container_port` (4000)
+  from the proxy's ALB group and nothing else, and
+  `module.litellm_gateway` creates a single ingress rule adding it
+  as a source on `sg_app` for `llm_port`. That rule lives in the gateway module
+  rather than here because this module has no knowledge of the proxy, and
+  adding a variable for a workload it does not own would put the coupling in
+  the wrong place.
+- `sg_operator` (declared in `sg_operator.tf`) is the group for an operator
+  CloudShell VPC session. It has **no ingress** and all egress: the session
+  reaches the CloudShell service through the NAT gateway, and reaches the
+  proxy by being a source on `litellm_alb_sg`. Attaching it therefore grants
+  the ability to call the ALB and nothing else. Its id is the
+  `operator_security_group_id` root output; the two-step attach is documented
+  in `terraform.tfvars.example`. Without it there is no in-VPC path to the
+  ALB at all, because the resolver is a private Route 53 zone.
+- The proxy's own ALB group is separate again, so widening the operator range
+  on that ALB never widens the container that runs the model traffic.
+- `sg_app` therefore has **two** ingress rules on `llm_port`: one from
+  `sg_inference_caller`, one from `sg_proxy`. Neither is a CIDR rule.
 - `sg_app` must be listed in `source_security_group_ids` on the endpoint SG. A
   new workload added without that entry has its endpoint traffic silently
   dropped.
 - The evaluation Lambda also attaches to `sg_app`. Its outbound traffic to S3,
   CloudWatch Logs and `bedrock-agent-runtime:RetrieveAndGenerate` goes through
   interface and gateway endpoints, all of which are default-on. The same holds
-  for the planned LLM proxy's `bedrock-runtime:ApplyGuardrail` calls, via the
+  for the LLM proxy task's `bedrock-runtime:ApplyGuardrail` calls, via the
   `bedrock_runtime` endpoint. NAT is only
   exercised when an endpoint is explicitly disabled, or when a future endpoint
   is added and the corresponding AWS service is not yet published in

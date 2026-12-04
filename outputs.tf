@@ -80,10 +80,11 @@ output "knowledge_base_generation_model_arn" {
     knowledge_base_evaluation_model_id into whichever of the three accepted
     forms applied.
 
-    One model, two callers: the evaluate Lambda uses it today, and the planned
-    LitellM proxy will pass the same ARN when it calls RetrieveAndGenerate.
-    Keeping both on one variable is deliberate -- if the proxy generated with a
-    different model, the evaluation baseline would stop describing production.
+    One model, two callers: the evaluate Lambda uses it today, and
+    module.litellm_gateway will pass the same ARN when it calls
+    RetrieveAndGenerate. Keeping both on one variable is deliberate -- if the
+    proxy generated with a different model, the evaluation baseline would stop
+    describing production.
 
     When the proxy's model invocation is enabled, this is the first entry of
     its model_arns. A cross-region inference profile needs the underlying
@@ -174,12 +175,11 @@ output "evaluation_results_bucket_arn" {
 }
 
 # --- Audit log ---
-# The bucket and delivery stream are provisioned here, but the producer is not:
-# an LLM proxy in front of the inference path is expected to call
-# modules/aws_bedrock_guardrail and then firehose:PutRecord. Exposing the
-# identifiers so an operator can export the audit store before a destroy (see
-# README.d/14-teardown.md) and point the future proxy's firehose:PutRecord grant
-# at the correct stream.
+# The bucket and delivery stream are provisioned here; the producer is
+# module.litellm_gateway, which cannot be deployed until its configuration
+# secret is populated. Exposing the identifiers so an operator can export the
+# audit store before a destroy (see README.d/14-teardown.md) and confirm the
+# proxy's firehose:PutRecord grant targets the correct stream.
 
 output "audit_log_bucket_id" {
   description = "Name of the sanitised prompt/response audit-log bucket. Export this before `tofu destroy` if audit records have accumulated."
@@ -202,11 +202,10 @@ output "audit_log_delivery_stream_name" {
 }
 
 # --- Content safety ---
-# The guardrail is provisioned and versioned, but nothing calls
-# ApplyGuardrail yet: the producing proxy is a later pass. guardrail_arn is the
-# base ARN, which is the resource an IAM policy grants bedrock:ApplyGuardrail
-# on; the version travels as a request parameter, and effective_version is the
-# value to pass.
+# The guardrail is provisioned and versioned. The caller is
+# module.litellm_gateway, whose task role grants bedrock:ApplyGuardrail on
+# guardrail_arn -- the base ARN, without a version suffix, because the version
+# travels as a request parameter and effective_version is the value to pass.
 
 output "guardrail_id" {
   description = "ID of the Bedrock guardrail. Pass alongside guardrail_effective_version to ApplyGuardrail, or to RetrieveAndGenerate's guardrailConfiguration."
@@ -229,11 +228,36 @@ output "guardrail_effective_version" {
 # the comment on module.litellm_config_secret in main.tf.
 
 output "litellm_config_secret_arn" {
-  description = "ARN of the LiteLLM configuration secret. Pass to module.workloads.litellm-gateway as config_secret_arn."
+  description = "ARN of the LiteLLM configuration secret. Pass to module.litellm_gateway as config_secret_arn."
   value       = module.litellm_config_secret.secret_arn
 }
 
 output "litellm_config_secret_name" {
   description = "Name of the LiteLLM configuration secret, for `aws secretsmanager put-secret-value` when populating it out of band."
   value       = module.litellm_config_secret.secret_name
+}
+
+output "litellm_alb_dns_name" {
+  description = "DNS name of the internal ALB fronting the LiteLLM proxy. Resolvable only from inside the VPC. Pair with litellm_alb_zone_id for a Route 53 alias record."
+  value       = module.litellm_gateway.alb_dns_name
+}
+
+output "litellm_alb_zone_id" {
+  description = "Hosted zone id of the internal ALB, for a Route 53 alias record."
+  value       = module.litellm_gateway.alb_zone_id
+}
+
+output "litellm_service_name" {
+  description = "Name of the ECS service. Use with `aws ecs update-service --force-new-deployment` to roll the task after a change Terraform cannot see -- a new secret version, for example, which the task reads at start."
+  value       = module.litellm_gateway.service_name
+}
+
+output "litellm_security_group_id" {
+  description = "Security group of the proxy tasks. Already registered on the endpoint SG by main.tf."
+  value       = module.litellm_gateway.security_group_id
+}
+
+output "litellm_alb_security_group_id" {
+  description = "Security group of the internal ALB. This is the group to add ingress to when making the proxy reachable."
+  value       = module.litellm_gateway.alb_security_group_id
 }

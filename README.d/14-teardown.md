@@ -1,5 +1,11 @@
 ## Teardown
 
+Destroy is the last resort, not the only option. If the goal is to stop paying
+rather than to remove the deployment, the staged idle profiles in
+`README.d/15-idle-and-restore.md` take the running cost from about $350/month
+to about $25/month while keeping every durable artefact and every restore path
+intact. Running is a superset of that document's Tier 1.
+
 ~~~bash
 tofu destroy -var-file=dev.tfvars
 ~~~
