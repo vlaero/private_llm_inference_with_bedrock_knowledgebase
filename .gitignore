@@ -37,6 +37,12 @@ override.tf.json
 *_override.tf
 *_override.tf.json
 
+# Terraform lock file
+.terraform.lock.hcl
+
+# Terraform backend.tf
+backend.tf
+
 # --- Local variable values ---
 #
 # terraform.tfvars holds the Docker Hub and GitHub PATs from
@@ -58,3 +64,10 @@ modules/rag-pipeline/evaluate.zip
 
 # --- OS noise ---
 .DS_Store
+
+# # Python caches
+*__pycache__*
+
+# # Repository achrive files
+*.tar.gz
+
