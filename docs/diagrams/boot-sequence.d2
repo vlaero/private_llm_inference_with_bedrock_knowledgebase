@@ -1,0 +1,56 @@
+# D2 companion to README.d/04-boot.mmd.
+
+#
+
+# NOT consumed by README.build.sh - see the note in architecture.d2.
+
+#
+
+# Two things do not survive the translation from Mermaid, and are carried by
+
+# the prose in README.d/03-architecture.md and README.d/05-boot.md instead:
+
+#
+
+#   1. D2 sequence diagrams have no Note-over syntax. The Mermaid version
+
+#      annotates the boot phase with "templated with bucket, key and region
+
+#      only" and the workload phase with "every other value was baked in at
+
+#      upload". Those are the two facts that explain why the template carries
+
+#      three variables and the fetched script carries the rest.
+
+#   2. There is no autonumber. D2 sequence diagrams are unnumbered by design,
+
+#      so ordering is positional only.
+
+#
+
+# Actors are inferred from the arrows rather than declared, so the lifeline
+
+# order is first-appearance order. That matches the Mermaid version.
+
+
+
+shape: sequence_diagram
+
+
+
+"Launch template" -> "Instance boot": "user_data is bootstrap-userdata.sh"
+
+"Instance boot" -> "S3 userdata bucket": "aws s3 cp with retry, up to 10 attempts"
+
+"S3 userdata bucket" -> "Instance boot": "userdata.sh or userdata-vllm.sh or userdata-vllm-neuron.sh"
+
+"Instance boot" -> "Workload script": "chmod +x then exec"
+
+"Workload script" -> "ECR pull-through cache": "pull container image"
+
+"ECR pull-through cache" -> "Workload script": "cached layers"
+
+"Workload script" -> "Aurora pgvector": "connect on 5432"
+
+"Workload script" -> "Route 53 private zone": "upsert A record for fqdn"
+
