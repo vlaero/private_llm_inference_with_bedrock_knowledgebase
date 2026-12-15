@@ -114,6 +114,29 @@ variable "log_retention_days" {
   }
 }
 
+variable "alarm_sns_topic_arns" {
+  description = <<-EOT
+    SNS topics notified when Firehose accepts a record and fails to deliver it
+    to S3.
+
+    Empty (the default) still creates the alarm: it enters ALARM state and is
+    visible in describe-alarms and the console. Nothing is notified until a
+    topic is supplied. Same convention as modules/rag-pipeline.
+
+    This covers ONE of the two ways an audit record is lost. A record the
+    producer never managed to send -- a denied firehose:PutRecord, a disabled
+    kinesis_firehose endpoint -- never reaches Firehose, so no metric in this
+    namespace moves for it. That failure is detected in
+    modules/workloads/litellm-gateway/audit-alarms.tf, which watches the
+    producer's log for its own "record dropped" line.
+
+    Any topic supplied must permit cloudwatch.amazonaws.com to sns:Publish, or
+    the alarm fires and the notification is dropped.
+  EOT
+  type        = list(string)
+  default     = []
+}
+
 variable "tags" {
   description = "Common tags"
   type        = map(string)

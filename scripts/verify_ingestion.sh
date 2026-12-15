@@ -9,7 +9,12 @@
 #   KB_ID=NXJC8JKEEH DS_ID=3Y5A04NZDV ./scripts/verify_ingestion.sh
 #
 # Optional overrides:
-#   REGION              default ap-northeast-2
+#   REGION              default ap-southeast-2. SET IT EXPLICITLY: a mismatch
+#                       reports as "Could not resolve a RAG cluster in
+#                       <region>; set CLUSTER_ID explicitly", which reads as
+#                       missing infrastructure rather than as the wrong region.
+#                       This script has no TF_VAR fallback at all, so the
+#                       hardcoded default is what applies if REGION is unset.
 #   CLUSTER_ID          default: first cluster whose identifier contains
 #                       "rag-cluster"
 #   DB_NAME             default ragdb (module default database_name)
@@ -102,7 +107,7 @@ case "$AWS_VERSION" in
     ;;
 esac
 
-REGION="${REGION:-ap-northeast-2}"
+REGION="${REGION:-ap-southeast-2}"
 KB_ID="${KB_ID:?set KB_ID to the knowledge base id}"
 DS_ID="${DS_ID:?set DS_ID to the data source id}"
 DB_NAME="${DB_NAME:-ragdb}"
@@ -201,15 +206,23 @@ echo "== 1. Ingestion job =="
 #     upload batch". A hand-started job has no execution behind it, so no
 #     evaluation runs afterwards either.
 #   - indexed 0 with modified 0 and scanned > 0 is a no-op resync: Bedrock
-#     skipped every document because its content hash is unchanged. That is
-#     success, not failure, and it means the rows in section 2 are from an
-#     earlier job.
+#     considered every document unchanged. Measured on this deployment, the
+#     counters a reader would reach for are zero as well -- skipped is 0, not
+#     21 -- so "skipped" does not identify this case, and looking for it
+#     concludes that nothing was skipped. The actual shape is every counter at
+#     zero except scanned.
+#
+#     It is success, not failure, and it means the rows in section 2 were
+#     written by an earlier job. Distinguishing that from a stale read is what
+#     section 2's column counts are for: filename did not exist before
+#     schema_version 4, so a non-null filename_set can only come from a write
+#     that saw the two-attribute sidecar, whatever this job's counters say.
 JOBS_ARGS=(
   --region "$REGION"
   --knowledge-base-id "$KB_ID"
   --data-source-id "$DS_ID"
   --max-results 10
-  --query 'reverse(sort_by(ingestionJobSummaries, &to_string(startedAt)))[0].{status:status,description:description,indexed:statistics.numberOfNewDocumentsIndexed,failed:statistics.numberOfDocumentsFailed,skipped:statistics.numberOfDocumentsSkipped,modified:statistics.numberOfModifiedDocumentsIndexed,scanned:statistics.numberOfDocumentsScanned,started:startedAt,updated:updatedAt}'
+  --query 'reverse(sort_by(ingestionJobSummaries, &to_string(startedAt)))[0].{jobId:ingestionJobId,status:status,description:description,indexed:statistics.numberOfNewDocumentsIndexed,failed:statistics.numberOfDocumentsFailed,skipped:statistics.numberOfDocumentsSkipped,modified:statistics.numberOfModifiedDocumentsIndexed,scanned:statistics.numberOfDocumentsScanned,started:startedAt,updated:updatedAt}'
   --output json
 )
 LATEST_JOB=$(aws bedrock-agent list-ingestion-jobs "${JOBS_ARGS[@]}")
@@ -217,6 +230,73 @@ if [[ -z "$LATEST_JOB" || "$LATEST_JOB" == "null" ]]; then
   echo "No ingestion jobs found for data source $DS_ID in $REGION."
 else
   printf '%s\n' "$LATEST_JOB"
+
+  # failureReasons, only when the job actually failed.
+  #
+  # This is the one field that says WHY documents failed, and
+  # list-ingestion-jobs does not return it at all -- it is on
+  # get-ingestion-job. Section 1 used to project the summary and stop, so a
+  # FAILED job reported scanned/failed counts and nothing else, and the cause
+  # went unread through three separate investigations of the same
+  # 21-documents-failed job. Fetch it here rather than leaving the next reader
+  # to know the API split.
+  #
+  # jq rather than --query, because this value is a list of strings of unknown
+  # length and --output text would join it with tabs into one unreadable line.
+  LATEST_STATUS=$(printf '%s' "$LATEST_JOB" | jq -r '.status // empty')
+  LATEST_JOB_ID=$(printf '%s' "$LATEST_JOB" | jq -r '.jobId // empty')
+
+  if [[ "$LATEST_STATUS" == "FAILED" && -n "$LATEST_JOB_ID" ]]; then
+    # An array, not a backslash continuation: see the PORTABILITY note at the
+    # top of this file.
+    FAILURE_ARGS=(
+      --region "$REGION"
+      --knowledge-base-id "$KB_ID"
+      --data-source-id "$DS_ID"
+      --ingestion-job-id "$LATEST_JOB_ID"
+      --query 'ingestionJob.failureReasons'
+      --output json
+    )
+    # Captured before it is parsed. Without the guard, a throttled or denied
+    # call aborts the whole report under set -e pipefail, losing sections 2-7
+    # to a diagnostic that is supposed to be an addition.
+    FAILURES=$(aws bedrock-agent get-ingestion-job "${FAILURE_ARGS[@]}" 2>/dev/null || true)
+
+    echo
+    echo "-- failure reasons for $LATEST_JOB_ID --"
+    if [[ -z "$FAILURES" || "$FAILURES" == "null" || "$FAILURES" == "[]" ]]; then
+      # Real and worth naming: a job can fail with no reasons attached, and
+      # an empty list then reads as "the API had nothing to say" rather than
+      # as "nobody asked".
+      echo "  (none reported; the reasons are per-document and absent when the"
+      echo "   sync fails before a document is attempted)"
+    else
+      printf '%s\n' "$FAILURES" | jq -r '.[]? // empty' | sed 's/^/  /'
+      # SQLState 42703 from the RDS storage backend is the one sidecar failure
+      # worth naming, because it is the one that has a fix and the message
+      # alone does not state it.
+      #
+      # It means a key declared in a .metadata.json has no matching column:
+      # every key in metadataAttributes is inserted into a column of that
+      # name, not into the metadata column. So document_name ingests
+      # (schema_version 3 created it) while any other key fails.
+      #
+      # It fails EVERY document in the run, not only the one whose sidecar
+      # declared the key. Measured on this deployment twice -- document_name
+      # before its column existed, and filename after it had been tried as a
+      # second attribute -- and misread both times, once as a problem with the
+      # document type and once as a limit on the number of attributes.
+      if printf '%s' "$FAILURES" | grep -q 'SQLState: 42703'; then
+        echo
+        echo "  SQLState 42703: a sidecar declares a key with no matching"
+        echo "  column. Every attribute in metadataAttributes becomes a column"
+        echo "  of that name in bedrock_integration.bedrock_kb, so the insert"
+        echo "  fails for every document in the run. Either drop the key from"
+        echo "  the sidecar, or add the column in init_db_schema and bump"
+        echo "  schema_version. The missing column is named in the reason above."
+      fi
+    fi
+  fi
 fi
 echo
 
@@ -239,13 +319,29 @@ echo "== 2. Row shape =="
 # count(DISTINCT ...) ignored every NULL row and reported 0 documents on a
 # fully indexed corpus. The correct key, when reading metadata at all, is
 # "sourceUrl".
+# filename is counted alongside document_name because it is the column that
+# settles the search_results[].filename question, and until now nothing read
+# it.
+#
+# The rule the RDS backend applies is that every key a .metadata.json sidecar
+# declares is inserted into a COLUMN of that name, never into the metadata
+# JSONB column. So a sidecar declaring both document_name and filename leaves
+# metadata holding only what the service writes itself (sourceUrl), and puts
+# the declared values in their own columns. Read metadata alone and a
+# two-attribute ingest is indistinguishable from a one-attribute one:
+# filename_set is what distinguishes them.
+#
+# On a cluster below schema_version 4 the column does not exist and this
+# errors with SQLState 42703 rather than reporting 0 -- deliberate, because a
+# missing column is the thing being asked about.
 sql "SELECT count(*) AS chunks,
             count(DISTINCT document_name) AS docs,
             min(vector_dims(vector)) AS min_dim,
             max(vector_dims(vector)) AS max_dim,
             count(*) FILTER (WHERE chunk IS NULL OR btrim(chunk) = '') AS empty_chunks,
             count(*) FILTER (WHERE metadata IS NULL) AS null_metadata,
-            count(document_name) AS document_name_set
+            count(document_name) AS document_name_set,
+            count(filename) AS filename_set
      FROM bedrock_integration.bedrock_kb;"
 
 echo "== 2b. Chunk length distribution =="
@@ -273,11 +369,20 @@ sql "SELECT count(*) FILTER (WHERE jsonb_typeof(metadata) = 'object') AS object_
             count(*) AS total_rows
      FROM bedrock_integration.bedrock_kb;"
 
+# Shows the columns a sidecar writes as well as the JSONB it does not touch.
+#
+# Reading only metadata_sample makes a stale read look like a finding: a corpus
+# ingested with a two-attribute sidecar still shows sourceUrl alone, because
+# the attributes went to document_name and filename. Compare the two columns
+# against document_name_set / filename_set in section 2 -- all-or-nothing on
+# both means every row was written by a job that saw the sidecars, and either
+# column at 0 against a populated document_name means the rows predate them.
 sql "SELECT document_name,
+            filename,
             count(*) AS chunks,
             left(min(metadata::text), 200) AS metadata_sample
      FROM bedrock_integration.bedrock_kb
-     GROUP BY document_name
+     GROUP BY document_name, filename
      ORDER BY chunks DESC
      LIMIT 10;"
 
@@ -495,10 +600,36 @@ else
   echo "-- deployed definition check --"
   DEFINITION=$(aws stepfunctions describe-state-machine --region "$REGION" --state-machine-arn "$SM_ARN" --query definition --output text 2>/dev/null || true)
 
-  if printf '%s' "$DEFINITION" | grep -q 'InitRestartCount'; then
-    echo "deployed ASL contains InitRestartCount: the restart budget and the"
-    echo "discovery Lambda are both applied, so a States.Runtime failure above"
-    echo "is NOT a revision problem and the cause above is the real one."
+  # The current generation is identified STRUCTURALLY, by the ConflictException
+  # catch carrying "ResultPath": null, rather than by a state name.
+  #
+  # InitRestartCount was the marker for "the budget is applied" until it turned
+  # out not to be: that generation had the budget and lost it, because a catch
+  # with no ResultPath replaces the state input, so $.restart was gone before
+  # IncrementRestartCount read it. The execution then failed with States.Runtime
+  # naming a missing JsonPath, which names no state a reader would connect to
+  # the catch. Reporting "the budget is applied, so a States.Runtime failure is
+  # NOT a revision problem" was therefore exactly wrong for that generation.
+  #
+  # "ResultPath": null appears once in the whole definition -- every other
+  # ResultPath carries a path -- so the literal is a precise discriminator, and
+  # it is the structural difference rather than a comment token that could be
+  # left behind after a partial revert.
+  if printf '%s' "$DEFINITION" | grep -q '"ResultPath": null'; then
+    echo "deployed ASL discards the conflict error without replacing the"
+    echo "state input (\"ResultPath\": null), so \$.restart survives the"
+    echo "adoption path and IncrementRestartCount can count. The restart"
+    echo "budget and the discovery Lambda are both applied, so a"
+    echo "States.Runtime failure above is NOT a revision problem and the"
+    echo "cause above is the real one."
+  elif printf '%s' "$DEFINITION" | grep -q 'InitRestartCount'; then
+    echo "deployed ASL contains InitRestartCount but NOT \"ResultPath\": null:"
+    echo "the restart budget and the discovery Lambda are applied, but the"
+    echo "ConflictException catch still replaces the state input, so"
+    echo "\$.restart is gone by the time IncrementRestartCount reads it."
+    echo "A collision whose lock holder has already finished therefore fails"
+    echo "with States.Runtime naming \$.restart.count instead of re-attempting"
+    echo "the start -- a revision problem, not contention. Run tofu apply."
   elif printf '%s' "$DEFINITION" | grep -q 'AdoptRunningJob'; then
     if printf '%s' "$DEFINITION" | grep -q 'aws-sdk:bedrockagent:listIngestionJobs'; then
       echo "deployed ASL has the first-generation adoption path: it calls"
@@ -562,10 +693,52 @@ else
   LAMBDA_RESULTS_PREFIX=$(printf '%s' "$CONFIG_JSON" | jq -r '.env.RESULTS_PREFIX // empty')
   LAMBDA_NUM_RESULTS=$(printf '%s' "$CONFIG_JSON" | jq -r '.env.EVALUATION_NUMBER_OF_RESULTS // empty')
 
+  # The optional second dataset.
+  #
+  # Printed because the gate is decided at PLAN time: the ASL's
+  # out_of_corpus_enabled flag is jsonencode(var.out_of_corpus_dataset_s3_uri
+  # != null) interpolated into CheckOutOfCorpusConfigured's source, so a
+  # deployment planned without the variable routes RunEvaluation straight to
+  # PipelineSucceeded and never enters the second state. Nothing else in this
+  # report -- or in section 5 -- would show that absence, because a disabled
+  # second evaluation produces no artefact of any kind.
+  #
+  # Unset is a supported configuration, not a fault. Set is the interesting
+  # case, which is why the existence probe below only runs for a set value.
+  LAMBDA_OUT_OF_CORPUS=$(printf '%s' "$CONFIG_JSON" | jq -r '.env.OUT_OF_CORPUS_DATASET_URI // empty')
+
   echo
   echo "lambda golden dataset:    ${LAMBDA_GOLDEN:-<unset>}"
   echo "lambda results prefix:    ${LAMBDA_RESULTS_PREFIX:-<unset>}"
   echo "lambda number of results: ${LAMBDA_NUM_RESULTS:-<unset>}"
+  echo "lambda out-of-corpus:     ${LAMBDA_OUT_OF_CORPUS:-<unset: second evaluation disabled>}"
+
+  # Existence check for the second object, mirroring the golden-dataset one at
+  # the end of this section. Read as the CALLER rather than the Lambda's role,
+  # so this proves the object is where the URI says -- not that the Lambda may
+  # read it. That grant is a separate Terraform change, scoped to the object
+  # ARN derived from the same variable.
+  #
+  # Worth having separately because the failure is late and partial: the second
+  # evaluation is its own Lambda invocation, so a missing object fails
+  # RunOutOfCorpusEvaluation AFTER the primary report has been written. The
+  # execution ends FAILED with the in-corpus report already in S3, which reads
+  # as "both evaluations failed" unless you know the order.
+  if [[ -n "$LAMBDA_OUT_OF_CORPUS" ]]; then
+    OOC_REST="${LAMBDA_OUT_OF_CORPUS#s3://}"
+    OOC_BUCKET="${OOC_REST%%/*}"
+    OOC_KEY="${OOC_REST#*/}"
+
+    echo
+    if aws s3api head-object --region "$REGION" --bucket "$OOC_BUCKET" --key "$OOC_KEY" --query '{size:ContentLength,lastModified:LastModified}' --output json 2>/dev/null; then
+      echo "out-of-corpus object exists and is readable by the current principal."
+    else
+      echo "out-of-corpus object is missing or not readable by the current principal."
+      echo "The next run will write the in-corpus report and then fail the"
+      echo "execution on the second invocation, so a FAILED status with a"
+      echo "report present is this, not a broken pipeline."
+    fi
+  fi
 
   # --- golden dataset ---
   if [[ -z "$LAMBDA_GOLDEN" ]]; then

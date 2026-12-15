@@ -41,9 +41,14 @@ error into a confusing one.
     variable, not the computed cluster attribute, to avoid an inconsistent
     final plan.
 15. **Editing the `init_db_schema` SQL does not re-run it.** Bump
-    `schema_version` (currently 3) on every SQL change. Version 3 added the
+    `schema_version` (currently 4) on every SQL change. Version 3 added the
     `document_name` column that Bedrock writes without declaring it in
-    `field_mapping`.
+    `field_mapping`; version 4 added `filename` for the same reason. The rule
+    behind both: every key a `.metadata.json` sidecar declares is inserted
+    into a **column of that name**, not into the `metadata` column, so a key
+    without a column fails the whole sync with `SQLState: 42703` naming the
+    missing column — as both `document_name` (before v3) and `filename`
+    (before v4) did.
 16. **The Bedrock role needs `rds:DescribeDBClusters` and
     `rds:DescribeDBInstances`**, not just Data API writes, or
     `CreateKnowledgeBase` fails validation.
@@ -83,6 +88,15 @@ error into a confusing one.
     already finished. Do not interpret an adopted execution as a failed one;
     the pass markers are `InitAdoptCount` and `AdoptRunningJob` in the
     execution history, not the absence of `ConflictException`.
+
+    The re-attempt is the part that broke, and it broke silently. The catch
+    omitted `ResultPath`, which does not discard the error — it replaces the
+    state input — so `$.restart` was gone before `IncrementRestartCount` read
+    it and the execution failed with `States.Runtime` naming a missing
+    JsonPath. Measured on one upload: two of five executions from a single
+    batch took that path and failed, three completed, so a partly-successful
+    run is the signature. The catch now sets `"ResultPath": null`; see item 31
+    for the general rule.
 24. **The adopted job's ID is what `RunEvaluation` records.** On the adoption
     path, `RunEvaluation` receives the adopted job's ID, not this execution's.
     A colliding pair of executions therefore both reach `RunEvaluation` and
@@ -103,19 +117,70 @@ error into a confusing one.
     `modules/rag-pipeline` rejects the combination at plan time; the reason is
     that embedded reference answers become retrievable and turn the evaluation
     into a self-fulfilling benchmark.
-28. **The evaluation model accepts three forms.** A bare foundation-model ID, a
+28. **The evaluation model accepts three forms, and `AccessDenied` has two
+    causes — not one.** The forms are a bare foundation-model ID, a
     cross-region inference-profile ID prefixed `us.`/`eu.`/`apac.`/`us-gov.`,
-    or a full ARN. The IAM policy covers all three; if RetrieveAndGenerate
-    fails with `AccessDenied`, switch to the `apac.` form or the full ARN —
-    `amazon.nova-lite-v1:0` on its own is not invocable on-demand in
-    ap-northeast-2.
+    or a full ARN. The IAM policy covers all three, so an `AccessDenied` from
+    RetrieveAndGenerate is usually not an IAM problem.
+
+    Which cause it is, is decided by
+    `aws bedrock get-foundation-model-availability`, not by trying the forms in
+    order:
+
+    **(a) the model is a bare ID and the region has no in-region on-demand
+    path for it.** The error says so directly —
+    `Invocation of model ID ... with on-demand throughput isn't supported` —
+    and the fix is the `apac.` form or the full ARN. `amazon.nova-lite-v1:0` in
+    ap-northeast-2 is this case.
+
+    **(b) the model is already a profile and the account has not accepted the
+    provider's agreement.** Measured on this deployment:
+    `anthropic.claude-opus-5` and `anthropic.claude-sonnet-5` both return
+    `regionAvailability: AVAILABLE`, `entitlementAvailability: AVAILABLE`,
+    `authorizationStatus: AUTHORIZED` and
+    `agreementAvailability.status: NOT_AVAILABLE`. Every non-embedding
+    candidate in ap-northeast-2 fails here while looking perfectly available on
+    the one field a reader would check. Accept it with
+    `create-foundation-model-agreement`; `list-foundation-model-agreement-offers`
+    shows what is on offer.
+
+    An earlier revision of this constraint named only (a), which sent a reader
+    whose model was already a profile to change a setting that was already
+    correct. The full procedure, including the four gates and how to prove the
+    deployed choice from the evaluation report, is in "Data residency and
+    choosing the evaluation model" in `README.d/03-architecture.md`.
+
+    A third failure is deliberately not in this list, because no API reports
+    it: RetrieveAndGenerate accepts a specific subset of models, and a rejected
+    one appears as `aggregate.failed` in the evaluation report with the Step
+    Functions execution still `SUCCEEDED`.
 29. **A `min_acus` of 0 auto-pauses the cluster but is not instantaneous.**
     `MinCapacity: 0` alone is not enough: it needs a supported
     `seconds_until_auto_pause` window (`MinCapacity = 0` is the only case in
     which Aurora accepts the argument) and an engine version AWS supports for
-    scale-to-zero. Acceptance at apply is not evidence of pausing; check
-    `aws rds describe-db-clusters` after ~10 minutes idle.
+    scale-to-zero. Acceptance at apply is not evidence of pausing, and
+    `aws rds describe-db-clusters` cannot supply that evidence: a paused
+    Serverless v2 cluster still reports `Status: available`, and
+    `ServerlessV2ScalingConfiguration.MinCapacity` reports the configured
+    floor rather than the current capacity. Both read identically whether the
+    cluster is paused or billing continuously. Only the CloudWatch
+    `ServerlessDatabaseCapacity` metric distinguishes them — the query is in
+    `README.d/15-idle-and-restore.md`.
 30. **The evaluation Lambda timeout is 900 s — the Lambda maximum.** Rough
     budget: ~150 questions at 5 s each including cold start, or ~300 at 3 s
     each. Growing the golden dataset past this needs a batching orchestrator,
     not a longer timeout.
+31. **A `Catch` without `ResultPath` replaces the state input; it does not
+    discard the error.** The default is `$`, so the caught error object becomes
+    the entire input to the next state and every earlier field is gone. The two
+    other forms are the ones to use: `"ResultPath": null` discards the error and
+    leaves the input intact, and `"ResultPath": "$.error"` keeps both. Both were
+    already used elsewhere in `ingest_evaluate.asl.json.tftpl`, which is what
+    made one omission hard to see — and it silently stripped `$.restart` from
+    the adoption path, so `IncrementRestartCount` raised `States.Runtime`
+    instead of counting and the restart budget never bounded anything. Any
+    catch whose `Next` state reads a field set before the error needs `null` or
+    a path; only a catch that routes straight to a `Fail` state can afford to
+    omit it. The structural check in section 6 of `scripts/verify_ingestion.sh`
+    greps for `"ResultPath": null` because a state name cannot show that the
+    input survived.

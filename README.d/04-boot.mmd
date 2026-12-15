@@ -5,7 +5,6 @@ sequenceDiagram
     participant S3 as S3 userdata bucket
     participant Work as Workload script
     participant ECR as ECR pull-through cache
-    participant DB as Aurora pgvector
     participant DNS as Route 53 private zone
 
     LT->>Boot: user_data is bootstrap-userdata.sh
@@ -16,5 +15,4 @@ sequenceDiagram
     Note over Work: every other value was baked in at upload
     Work->>ECR: pull container image
     ECR-->>Work: cached layers
-    Work->>DB: connect on 5432
     Work->>DNS: upsert A record for fqdn

@@ -316,7 +316,12 @@ resource "null_resource" "init_db_schema" {
     #       and pgvector rejected every insert with SQLState 42703
     #       (undefined_column) until it existed. See the note above the
     #       ALTER TABLE below.
-    schema_version = "3"
+    #   4 = added the filename column, so a sidecar may declare "filename"
+    #       alongside "document_name". Same error, same cause: every key in a
+    #       sidecar's metadataAttributes is inserted into a column of that
+    #       name, so a key without a column fails every document in the sync.
+    #       See the note above the ALTER TABLE below.
+    schema_version = "4"
   }
 
   provisioner "local-exec" {
@@ -367,26 +372,58 @@ resource "null_resource" "init_db_schema" {
         --sql "CREATE TABLE IF NOT EXISTS bedrock_integration.bedrock_kb (id UUID PRIMARY KEY, chunk TEXT NOT NULL, vector VECTOR(${local.vector_dimension}) NOT NULL, metadata JSONB, document_name TEXT);"
 
       # CREATE TABLE IF NOT EXISTS is a no-op against a table that already
-      # exists, so the column has to be added separately for any cluster
-      # created before schema_version 3. ADD COLUMN IF NOT EXISTS makes this
-      # idempotent, which is what the always-re-run provisioner needs.
+      # exists, so these columns have to be added separately for any cluster
+      # created before their schema_version. ADD COLUMN IF NOT EXISTS makes
+      # them idempotent, which is what the always-re-run provisioner needs.
       #
-      # Why the column is required at all: ingest was failing with
+      # THE RULE BOTH COLUMNS COME FROM, stated once because it took three
+      # investigations to read it off the error:
+      #
+      #   every key in a sidecar's metadataAttributes is inserted into a
+      #   COLUMN of that name, not into the metadata JSONB column.
+      #
+      # So declaring an attribute is a schema change, and a key with no
+      # column fails the insert for every document in the sync. The error
+      # names the column:
       #
       #   ERROR: column "document_name" of relation "bedrock_kb" does not
-      #   exist; SQLState: 42703
+      #   exist; Position: 89; SQLState: 42703
       #
-      # for all 20 documents while the knowledge base's field_mapping named
-      # only id/vector/chunk/metadata and aws_bedrockagent_knowledge_base
-      # showed no drift. Bedrock therefore writes document_name of its own
-      # accord rather than from field_mapping, and the table has to carry it.
-      # Nothing in the retrieval path reads it.
+      # which is what all 20 documents failed with before document_name
+      # existed, and what all 21 failed with when a sidecar declared
+      # "filename" afterwards. Both were misread at the time -- the first as
+      # a problem with the document type, the second as "a second attribute
+      # fails the whole data source". Neither was right; the missing column
+      # was named in the message throughout.
+      #
+      # Nothing in the retrieval path reads either column. field_mapping has
+      # exactly four slots and names neither, which is why a column the
+      # service writes from a sidecar cannot be declared there.
+      #
+      # These are not in the CREATE TABLE above on purpose: a fresh cluster
+      # reaches the same shape by running the CREATE and then these ALTERs,
+      # and keeping the ALTERs unconditional means one code path for new and
+      # existing clusters rather than two that can drift.
       aws rds-data execute-statement \
         --region "${var.aws_region}" \
         --resource-arn "${aws_rds_cluster.rag_db.arn}" \
         --secret-arn "${aws_rds_cluster.rag_db.master_user_secret[0].secret_arn}" \
         --database "${var.database_name}" \
         --sql "ALTER TABLE bedrock_integration.bedrock_kb ADD COLUMN IF NOT EXISTS document_name TEXT;"
+
+      # filename, from schema_version 4. Reopens the search_results[].filename
+      # question properly: with the column present the ingest succeeds, so
+      # verify_ingestion.sh section 2c can say whether the value also reaches
+      # the metadata JSONB column -- which is the column LiteLLM reads. If it
+      # does not, no sidecar can fix the placeholder and
+      # location.s3Location.uri from a direct Retrieve is the citation
+      # identity.
+      aws rds-data execute-statement \
+        --region "${var.aws_region}" \
+        --resource-arn "${aws_rds_cluster.rag_db.arn}" \
+        --secret-arn "${aws_rds_cluster.rag_db.master_user_secret[0].secret_arn}" \
+        --database "${var.database_name}" \
+        --sql "ALTER TABLE bedrock_integration.bedrock_kb ADD COLUMN IF NOT EXISTS filename TEXT;"
 
       # Re-assert the column type. pgvector has no cast between different
       # vector dimensions, so when the existing column already matches this

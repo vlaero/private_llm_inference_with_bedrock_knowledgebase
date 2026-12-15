@@ -72,9 +72,9 @@ variable "kms_key_arn" {
 
 variable "guardrail_arn" {
   description = <<-EOT
-    ARN of the Bedrock guardrail the proxy applies to every prompt and
-    response. Pass module.<guardrail>.guardrail_arn -- the BASE ARN, without
-    a /version/<n> suffix. The version is a request parameter, and scoping the
+    ARN of the Bedrock guardrail the proxy applies to every prompt and every
+    response. Pass module.<guardrail>.guardrail_arn -- the BASE ARN, without a
+    /version/<n> suffix. The version is a request parameter, and scoping the
     policy to a version-scoped ARN denies every call.
 
     Null (the default) omits the bedrock:ApplyGuardrail statement entirely.
@@ -100,6 +100,30 @@ variable "audit_delivery_stream_arn" {
     statement. Unlike the guardrail, omitting this is a supported
     configuration: a proxy that does not audit still sanitises, it just
     leaves no trail.
+
+    Set together with audit_delivery_stream_name. The ARN scopes the IAM
+    grant; the name is what the callback passes to PutRecord. One without the
+    other produces either a permitted write that never happens (ARN only) or
+    a write that is denied at runtime (name only), which the precondition on
+    validate_gateway_iam rejects at plan time.
+  EOT
+  type        = string
+  default     = null
+}
+
+variable "audit_delivery_stream_name" {
+  description = <<-EOT
+    Name of the same delivery stream, passed to the task as
+    AUDIT_DELIVERY_STREAM. Pass module.audit_log.delivery_stream_name.
+
+    PutRecord takes a name, not an ARN, so the callback cannot derive this
+    from audit_delivery_stream_arn without parsing it. The root already has
+    both outputs; passing both keeps the coupling explicit.
+
+    Null with a null ARN disables auditing. Null with a set ARN is a
+    configuration error and fails the plan: the grant would exist and the
+    write would silently no-op because the callback checks this value before
+    calling Firehose.
   EOT
   type        = string
   default     = null
@@ -109,16 +133,59 @@ variable "audit_write_mode" {
   description = <<-EOT
     Whether a failed audit write should fail the request or be dropped.
 
-      "blocking"     (default) the request fails if Firehose rejects the
-                     record. Chosen as the default because an audit trail with
-                     holes is worse than an outage: a gap is indistinguishable
-                     from a period of no traffic, so it cannot be detected
-                     after the fact.
-      "best_effort"  the request succeeds and the failure is logged.
+      "blocking"     (default) the callback re-raises a delivery failure.
+                     MEASURED: this does NOT propagate. The request still
+                     succeeds and the record is still lost.
+
+                     scripts/verify-audit-blocking.sh attaches an explicit
+                     Deny for firehose:PutRecord to the task role as a
+                     separate inline policy (invisible to Terraform, so no
+                     plan drift), sends one request, and removes the policy.
+                     Run against a healthy deployment, the request returned
+                     HTTP 200 with the Deny in place. LiteLLM dispatches
+                     success callbacks as background tasks, so the raise from
+                     firehose_audit.py never reaches the response.
+
+                     So the name of this value describes an intent the image
+                     does not implement. It is kept rather than renamed
+                     because renaming it would imply a behaviour change and
+                     there is none.
+      "best_effort"  the failure is printed to the task log and the request
+                     succeeds.
+
+                     BOTH MODES PRINT, so this is not the more observable of
+                     the two. _on_failure() prints
+                     "firehose_audit: record dropped" before the blocking
+                     branch re-raises, so the line appears either way and the
+                     producer-side metric filter matches in both modes. What
+                     the value changes is only whether an exception is raised
+                     afterwards -- into a handler that discards it.
+
+                     An earlier revision of this description claimed the
+                     opposite: that best_effort produces the log line and
+                     blocking re-raises "without logging it". The source
+                     contradicts it -- the print precedes the branch -- and
+                     the claim mattered because the producer-side alarm is a
+                     metric filter over exactly that line.
 
     IAM is identical either way -- this is not a permission switch. The value
     is exported so the task definition can set it as AUDIT_WRITE_MODE, which
     keeps the policy and the behaviour declared in one place.
+
+    An audit trail with holes is worse than an outage, because a gap is
+    indistinguishable from a period of no traffic and cannot be detected after
+    the fact. That was the argument for defaulting to "blocking".
+
+    The measurement above removes it. Neither value fails the request, so this
+    variable currently selects between two ways of logging a drop, not between
+    failing closed and failing open. Do not read "blocking" as a guarantee.
+
+    Closing the gap properly needs the callback to be awaited, which is
+    LiteLLM's scheduling rather than this module's. What this module CAN do is
+    detect the drop, and it does: audit-alarms.tf watches the task log for the
+    callback's "record dropped" line, and modules/platform/audit-log alarms on
+    AWS/Firehose DeliveryToS3.Success for the delivery half. See
+    var.audit_drop_alarm_topic_arns for the notification target.
   EOT
   type        = string
   default     = "blocking"
@@ -127,6 +194,35 @@ variable "audit_write_mode" {
     condition     = contains(["blocking", "best_effort"], var.audit_write_mode)
     error_message = "audit_write_mode must be \"blocking\" or \"best_effort\"."
   }
+}
+
+variable "audit_drop_alarm_topic_arns" {
+  description = <<-EOT
+    SNS topics notified when the proxy drops an audit record.
+
+    Empty (the default) still creates the alarm. It enters ALARM state and is
+    visible in describe-alarms and in the console, which is how a silently
+    dropped record gets noticed without anyone having set up a topic first.
+    Nothing is notified until a topic is supplied.
+
+    Two alarms cover the two failure shapes, and only one of them is here:
+
+      this module          the callback could not call Firehose at all. A
+                           CloudWatch Logs metric filter watches the task log
+                           for "firehose_audit: record dropped" and alarms on
+                           any occurrence. Firehose never sees these records,
+                           so no AWS/Firehose metric moves.
+      modules/platform/audit-log
+                           Firehose accepted the record and failed to put it
+                           to S3. Alarms on AWS/Firehose DeliveryToS3.Success.
+
+    Any topic supplied must permit cloudwatch.amazonaws.com to sns:Publish, or
+    the alarm fires and the notification is dropped. This module does not
+    create the topic: creating it plus a confirmed subscription is not
+    something a workload module should do on the operator's behalf.
+  EOT
+  type        = list(string)
+  default     = []
 }
 
 variable "enable_model_invocation" {
@@ -179,18 +275,34 @@ variable "model_arns" {
 
 variable "knowledge_base_id" {
   description = <<-EOT
-    Optional Bedrock Knowledge Base id, for a proxy that performs retrieval
-    itself rather than leaving it to the client.
+    Optional Bedrock Knowledge Base id. Grants this task role
+    bedrock:Retrieve and bedrock:RetrieveAndGenerate on that knowledge base.
 
-    Null (the default) omits the RetrieveAndGenerate grant. Setting it enables
-    a route where the caller posts a question and the proxy returns a grounded
-    answer with citations.
+    EXERCISED BY THE PROXY. The `local-grounded` model entry that
+    scripts/write-litellm-config.sh emits references this knowledge base
+    through a `vector_store_registry` block, and LiteLLM's vector store
+    registry calls bedrock:Retrieve on it before dispatching to the named
+    model. Generation stays on the self-hosted vLLM, which is why
+    RetrieveAndGenerate is not the action on this path despite being granted
+    alongside it. See "Knowledge-base retrieval" in README.d/03-architecture.md.
 
-    Read the generation-model caveat before enabling it: RetrieveAndGenerate
-    invokes a model on the caller's behalf, and that invocation is NOT covered
-    by the model_arns grant unless the same model also appears there. The
-    symptom is a per-question AccessDenied inside an otherwise successful
-    request.
+    NOT paired with enable_model_invocation. A knowledge base can be named with
+    model invocation off, which is the configuration this proxy actually runs:
+    `local-grounded` calls bedrock:Retrieve and then dispatches to the
+    self-hosted vLLM, authorised by the upstream security-group rule rather
+    than model_arns.
+
+    An earlier revision required enable_model_invocation = true here and was
+    wrong about which call this module makes -- it would have rejected a valid
+    Retrieve-only deployment. See the note in main.tf where that precondition
+    used to be.
+
+    RetrieveAndGenerate is a different path, used by the evaluate Lambda rather
+    than by this proxy. There the generation model IS authorised separately
+    from the knowledge base, so a caller that wires RetrieveAndGenerate
+    through this proxy must set enable_model_invocation and list the model in
+    model_arns, or see a per-question AccessDenied inside an otherwise
+    successful request.
   EOT
   type        = string
   default     = null
@@ -315,7 +427,20 @@ variable "alb_ingress_security_group_ids" {
 }
 
 variable "alb_idle_timeout" {
-  description = "ALB idle timeout in seconds. AWS accepts 1-4000."
+  description = <<-EOT
+    ALB idle timeout in seconds. AWS accepts 1-4000.
+
+    This is an INACTIVITY timer, not a request timeout: a non-streamed
+    generation sends no bytes while the model works, so the clock runs from
+    request arrival to the single response byte. The 60 s default is too short
+    for anything writing a long chain of thought, and it fails as a 504 from
+    the load balancer with nothing in the proxy log naming the cause. The root
+    raises it to 300.
+
+    The full reasoning, and the cost of setting it very high, is on `aws_lb.this`
+    in `alb.tf` rather than repeated here -- one authoritative copy, because two
+    copies of the same explanation is how this module's comments drifted before.
+  EOT
   type        = number
   default     = 60
 
@@ -388,7 +513,35 @@ variable "container_image" {
 }
 
 variable "task_cpu" {
-  description = "Fargate task CPU units. 512 is half a vCPU and is the smallest size that comfortably runs a Python ASGI proxy."
+  description = <<-EOT
+    Fargate task CPU units. 512 is half a vCPU, and it is the module default.
+
+    It is NOT the cheapest legal pair with 2048 MB. Fargate accepts 256
+    units with 2048 MB, and that is cheaper still. 512 is the lowest this
+    module will default to, for the startPeriod reason given below -- not the
+    lowest Fargate permits. An earlier revision of this line said "cheapest",
+    which would have argued for 256.
+
+    It is NOT the size the root runs, and an earlier revision of this
+    description called it "the smallest size that comfortably runs a Python
+    ASGI proxy", which the root's measurement contradicts. The root sets
+    litellm_task_cpu to 1024 because the 120 s startPeriod has to cover
+    LiteLLM's import graph -- FastAPI, Uvicorn, Pydantic and the provider SDK
+    tree -- and on a shared half-vCPU a cold start can approach that.
+
+    Note what CPU does not do here: the startup failure this stack actually
+    hit was a memory ceiling, fixed by litellm_task_memory at 2048. Adding CPU
+    does not stop a hard memory limit from SIGKILLing the process. The two
+    variables were raised for different reasons and only one of them was the
+    OOM.
+
+    512 remains legal and is the module default, so a direct consumer gets the
+    pair whose cold start the 120 s startPeriod can cover; the root overrides
+    it with 1024. "Working" here means "meets the startPeriod", not "cheapest"
+    -- 256 with 2048 is cheaper and this module accepts it, which is why the
+    paragraph above distinguishes the two. The pairing itself is checked at
+    plan time by validate_gateway_iam.
+  EOT
   type        = number
   default     = 512
 
@@ -399,9 +552,35 @@ variable "task_cpu" {
 }
 
 variable "task_memory" {
-  description = "Fargate task memory in MiB. Must be a valid pairing for task_cpu; 1024 with 512 is the smallest that is not memory-starved."
+  description = <<-EOT
+    Fargate task memory in MiB. Must be a valid pairing for task_cpu.
+
+    That pairing is NOT checked by a variable validation, and this description
+    used to point at var.task_cpu's for it. A validation cannot reference
+    another variable, so the CPU-side condition only lists legal CPU values
+    and says nothing about memory. The pairing is enforced by the precondition
+    on validate_gateway_iam in main.tf, which can see both and which spells
+    out the full set of legal pairs.
+
+    Default 2048, matching the root. It was 1024, described as "the smallest
+    that is not memory-starved" -- that was wrong, and measurably so. The root
+    raised litellm_task_memory to 2048 after the container was OOM-killed with
+    exit code 137 at 1024, before it had served a request. LiteLLM's import
+    graph alone -- FastAPI, Uvicorn, Pydantic and the provider SDK tree -- is
+    enough to reach a 1 GiB hard limit at startup.
+
+    The old default was worse than merely too small. The root overrode it, so
+    the root worked while a direct module consumer with no override got a task
+    that started and was then SIGKILLed. Two defaults disagreeing about the
+    same image reads as a flaky deployment rather than as a configuration
+    error, which is why this now matches the value that is known to work.
+
+    1024 remains legal because it is the cheapest pair for task_cpu = 512, but
+    it is not a working value for this image. Use 2048 or more unless you have
+    measured otherwise.
+  EOT
   type        = number
-  default     = 1024
+  default     = 2048
 }
 
 variable "cpu_architecture" {
@@ -437,9 +616,98 @@ variable "desired_count" {
 }
 
 variable "health_check_grace_period_seconds" {
-  description = "Seconds ECS allows a new task to pass the target group health check before treating it as unhealthy. Covers LiteLLM's config parse at startup."
+  description = <<-EOT
+    Seconds ECS allows a new task to register healthy with the target group
+    before the deployment circuit breaker treats it as failed.
+
+    Default 180, raised from 60 because 60 cannot work. The arithmetic, with
+    the target group settings in alb.tf:
+
+      interval            30 s per check
+      healthy_threshold   2 consecutive successes to go healthy
+
+    so a task whose process answers at t=0 is not HEALTHY until t=60 -- which
+    is the same instant the grace period expires. Any nonzero startup time
+    therefore misses the window, and LiteLLM's is far from zero: it parses its
+    config at startup and imports FastAPI, Uvicorn, Pydantic and the provider
+    SDK tree first, which on a shared vCPU is tens of seconds.
+
+    Because service.tf enables the circuit breaker (enable = true,
+    rollback = true) the consequence is not a slow deploy but a rolled-back
+    one: ECS replaces a task that was about to pass, and the service events
+    name the health check rather than the timing. That reads as a broken proxy.
+
+    180 gives a cold start roughly 120 s to bind plus the 60 s of health
+    checks. A generous window costs only that a genuinely broken task takes
+    longer to be replaced.
+
+    Lowering healthy_threshold to 1 would also fit inside 60 s and is the wrong
+    fix: one passing check is not evidence of a serving task, and it makes the
+    target group flap on a partially-initialised proxy.
+  EOT
   type        = number
-  default     = 60
+  default     = 180
+
+  validation {
+    condition     = var.health_check_grace_period_seconds >= 0
+    error_message = "health_check_grace_period_seconds must not be negative."
+  }
+}
+
+variable "enable_execute_command" {
+  description = <<-EOT
+    Enable ECS Exec on the service, so a shell can be opened in a running
+    task with `aws ecs execute-command`.
+
+    Off by default. It is a diagnostic capability, not a runtime one: it lets
+    anyone with ecs:ExecuteCommand in this account run arbitrary commands as
+    the task role, inside the task's network namespace. Leave it off except
+    while investigating.
+
+    It exists because LiteLLM's error handling defeats every external
+    diagnostic. Its guardrail hooks catch botocore's ClientError and re-raise
+    their own exception with type=permission_error and code=403 whatever the
+    underlying AWS error was, so an IAM denial, a ValidationException and a
+    missing-authentication-token all produce an identical response body and
+    an identical log line at INFO. The request LiteLLM sent is logged at
+    DEBUG, but not the response it got back.
+
+    A shell in the task answers a narrower question than it appears to: does
+    the AWS call work at all under this role. It does NOT reproduce LiteLLM's
+    failure -- when the guardrail 403 was finally explained, the equivalent
+    boto3 call under the task role succeeded (action=NONE) while LiteLLM's own
+    call failed. See the longer note on the root
+    litellm_enable_execute_command variable.
+
+    Requires the task role to hold the four ssmmessages actions, which are
+    added to its policy when this is true.
+
+    A CHANGE HERE DOES NOT REACH RUNNING TASKS. enableExecuteCommand is a
+    service attribute applied when a task is started, not a property of the
+    task definition, so flipping it updates the service and leaves the
+    existing tasks exactly as they were. The symptom is
+
+      InvalidParameterException: The execute command failed because execute
+      command was not enabled when the task was run or the execute command
+      agent isn't running
+
+    which reads like a broken role or a missing agent and is neither. After
+    apply, force a deployment so the tasks are recreated with the flag:
+
+      aws ecs update-service \
+        --cluster <cluster> --service <service> --force-new-deployment
+
+    Confirm per-task rather than per-service before retrying:
+
+      aws ecs describe-tasks --cluster <cluster> --tasks <arn> \
+        --query 'tasks[0].enableExecuteCommand'
+
+    Related: an instance recycled for a different reason -- an image tag
+    change, a task_memory bump -- picks the flag up incidentally, which makes
+    this look intermittent.
+  EOT
+  type        = bool
+  default     = false
 }
 
 # --- Cluster ----------------------------------------------------------------
@@ -482,6 +750,46 @@ variable "log_retention_days" {
   }
 }
 
+variable "log_level" {
+  description = <<-EOT
+    Log level for the LiteLLM process, passed as LITELLM_LOG.
+
+    "INFO" (the default) logs requests and errors. INFO is not enough to
+    diagnose a failed guardrail hook, because LiteLLM's error mapping is
+    lossy: it catches the botocore ClientError and re-raises its own
+    exception with type=permission_error and code=403 regardless of the
+    underlying AWS error code, and the original message never reaches the
+    task log. That is why a guardrail failure looks identical whether the
+    cause is an IAM denial, a malformed request or a missing parameter.
+
+    "DEBUG" logs the request LiteLLM sent -- URL, headers and JSON body --
+    which is enough to confirm the body is well formed. It does NOT log the
+    underlying botocore exception.
+
+    That was measured on this deployment: with DEBUG set, LiteLLM logged the
+    request it sent and the URL it posted to, then re-raised its own wrapper
+    with the exception absent from the task log. An earlier revision of this
+    description claimed DEBUG revealed it, and the claim sent at least one
+    investigation looking for a log line that is never emitted.
+
+    Turn it on to diagnose, then set it back. DEBUG logs full request and
+    response bodies to CloudWatch, including prompt content, which is the
+    same material the audit-log path exists to handle deliberately rather
+    than incidentally.
+
+    LiteLLM reads this at import time, so a change produces a new task
+    definition revision and ECS rolls the service automatically. No secret
+    update and no image change is involved.
+  EOT
+  type        = string
+  default     = "INFO"
+
+  validation {
+    condition     = contains(["DEBUG", "INFO", "WARNING", "ERROR"], var.log_level)
+    error_message = "log_level must be one of DEBUG, INFO, WARNING or ERROR."
+  }
+}
+
 # --- Preconditions ----------------------------------------------------------
 
 variable "config_secret_version_written" {
@@ -494,9 +802,21 @@ variable "config_secret_version_written" {
     spends several minutes rolling back through the circuit breaker before
     reporting anything that points at the cause.
 
-    The gate in validate_gateway_iam turns that into a plan error naming the
-    command to run. Defaults to true so a caller that populates the secret
-    entirely out of band, and does not track it in Terraform, is not blocked.
+    THE GATE DOES NOT FIRE FOR THAT CASE, and an earlier revision of this
+    description claimed it turned the above into a plan error naming the
+    command. It does not, for two reasons:
+
+      - The default is true, so the condition short-circuits and the
+        precondition is never evaluated. It exists for a caller that sets this
+        false deliberately, not for the out-of-band-populated case.
+      - When the secret genuinely has no version, the data source in main.tf
+        fails first, with "can't find the specified secret value for staging
+        label: AWSCURRENT". That names neither this variable nor the command
+        that fixes it.
+
+    The recovery is the two-phase first apply documented in
+    README.d/01-overview.md: target the secret module, populate it, apply the
+    rest.
   EOT
   type        = bool
   default     = true

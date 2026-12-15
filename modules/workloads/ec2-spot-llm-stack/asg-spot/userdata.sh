@@ -39,11 +39,11 @@ if [ -f /etc/os-release ]; then
     echo "Amazon Linux detected"
     # Optimization: Accelerate network mirror downloads
     echo "max_parallel_downloads=10" >> /etc/dnf/dnf.conf
-    
+
     dnf update -y --exclude=nvidia-*,cuda-*
     dnf install -y jq curl-minimal docker
     systemctl enable --now docker
-    
+
     echo "Checking for NVIDIA GPU hw..."
     if lspci | grep -i nvidia > /dev/null; then
       echo "NVIDIA GPU hw detected."
@@ -87,7 +87,7 @@ if [ -f /etc/os-release ]; then
       else
         nvidia-smi -pm 1 || echo "Could not set persistence mode."
       fi
- 
+
       nvidia-smi || echo "Warning: nvidia-smi failed to run."
     fi
   elif [[ "$ID" == "ubuntu" || "$ID" == "debian" ]]; then
@@ -287,7 +287,7 @@ if [ "$HAS_GPU" = true ]; then
     OLLAMA_GPU_FLAG="--gpus all"
     FLASH_ATTN="1"
     ENV_THREADS=""                     # No CPU thread limit when using GPU
-    
+
     if [ "$GPU_MEMORY_GB" -ge 15 ]; then
         NUM_GPU_LAYERS=-1
     else
@@ -300,7 +300,7 @@ else
     OLLAMA_GPU_FLAG=""
     ENV_THREADS="-e OLLAMA_NUM_THREADS=$${OLLAMA_THREADS}"
     NUM_GPU_LAYERS=0
-    
+
     case "$CPU_CAPABILITY" in
         high)
             NUM_BATCH=128
@@ -324,13 +324,28 @@ image_name="ollama/ollama:latest"
 docker pull $${DOCKERHUB_ECR_URL}/$${image_name}
 
 echo "Launching $${LLM_FRAMEWORK} container engine..."
+# The :z on the model-volume mount below relabels the host path for SELinux,
+# matching userdata-vllm.sh. On Amazon Linux 2023 in enforcing mode an
+# unlabelled bind mount is denied, and the symptom is the container exiting at
+# start with a permission error against a directory it can see on the host.
+#
+# THIS COMMENT SITS ABOVE THE COMMAND, NOT BETWEEN ITS CONTINUED LINES.
+#
+# A `#` at the start of a continuation line begins a comment on the joined
+# logical line, so an inline comment there swallows the rest of the invocation:
+# the `-v` mount and every argument after it never reach docker, and the
+# orphaned line then runs as its own command and fails with
+# "-v: command not found" under set -e. The instance never serves.
+#
+# `bash -n` does not catch that: the stranded line is valid syntax, so the
+# script parses cleanly and fails only at boot.
 docker run -d \
   --name ollama-engine \
   $OLLAMA_GPU_FLAG \
   --network agent-framework-net \
   --restart unless-stopped \
   -p 11434:11434 \
-  -v /data/ollama/models:/root/.ollama/models \
+  -v /data/ollama/models:/root/.ollama/models:z \
   -e OLLAMA_HOST=0.0.0.0 \
   -e OLLAMA_FLASH_ATTENTION="$${FLASH_ATTN}" \
   -e OLLAMA_KV_CACHE_TYPE=q8_0 \
@@ -371,9 +386,22 @@ for i in $(seq 1 "$MAX_WAIT"); do
 done
 
 if [[ "$READY" != "true" ]]; then
-    echo "ERROR: Timed out waiting for Ollama to start"
-    docker logs ollama-engine || true
-    exit 1
+    # Continue rather than exit, matching userdata-vllm.sh.
+    #
+    # Exiting here aborts BEFORE the Route 53 upsert at the end of this
+    # script, so the A record is never written and `llm_fqdn` never resolves.
+    # The LLM proxy's target group then reports the upstream as unreachable
+    # with nothing anywhere naming the DNS record as the cause -- while the
+    # logs that would explain it sit in the container that is still starting.
+    #
+    # The four-minute window is short for a cold instance pulling a multi-
+    # gigabyte model over the ECR pull-through cache, so timing out is the
+    # expected case on a first boot, not an exceptional one. The vLLM script
+    # already treats it this way.
+    echo "WARNING: Timed out waiting for Ollama API after $((MAX_WAIT * WAIT_INTERVAL))s"
+    echo "         Continuing so the DNS record is still written; later steps"
+    echo "         will fail loudly if the engine never comes up."
+    docker logs --tail 50 ollama-engine 2>&1 || true
 fi
 
 runtime=$(( $(date +%s) - start ))

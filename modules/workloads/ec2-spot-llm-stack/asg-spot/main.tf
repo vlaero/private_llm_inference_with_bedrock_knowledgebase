@@ -231,13 +231,31 @@ resource "aws_iam_role_policy" "ebs_modify" {
     Version = "2012-10-17"
     Statement = [
       {
+        Sid    = "DescribeForVolumeDiscovery"
         Effect = "Allow"
         Action = [
           "ec2:DescribeInstances",
-          "ec2:DescribeVolumes",
-          "ec2:ModifyVolume"
+          "ec2:DescribeVolumes"
         ]
+        # The Describe actions do not support resource-level permissions, so
+        # "*" is required here rather than over-broad.
         Resource = "*"
+      },
+      {
+        # Separated from the Describe actions above because ModifyVolume DOES
+        # support resource-level permissions. Previously all three actions
+        # shared Resource = "*", which meant a compromised inference instance
+        # could reduce the IOPS of any volume attached to any instance in the
+        # account -- the one write action in this policy, scoped to nothing.
+        #
+        # Still account-wide for volumes, because the model volume's id is
+        # assigned by the launch template at boot and is not known at plan
+        # time. That is the narrowest scope expressible without tagging the
+        # volume and adding an ec2:ResourceTag condition.
+        Sid      = "ModifyVolumesOnly"
+        Effect   = "Allow"
+        Action   = ["ec2:ModifyVolume"]
+        Resource = "arn:aws:ec2:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:volume/*"
       }
     ]
   })

@@ -1,0 +1,5 @@
+ZX-9000 Gateway — Operations Summary
+
+The ZX-9000 gateway supports a maximum of 48 concurrent sessions.
+Sessions above that limit are queued for up to 30 seconds and then rejected
+with error code E-4291. The gateway firmware is version 7.4.2.

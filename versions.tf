@@ -10,9 +10,9 @@ terraform {
       source  = "hashicorp/null"
       version = "~> 3.2"
     }
-    # Used by modules/rag-pipeline to zip the start/evaluate Lambdas. Pinned
-    # so a silent major-version bump cannot change the zip encoding and leave
-    # the Lambda deployed with old code.
+    # Used by modules/rag-pipeline to zip its three Lambdas -- start-pipeline,
+    # discover-job and evaluate. Pinned so a silent major-version bump cannot
+    # change the zip encoding and leave a Lambda deployed with old code.
     archive = {
       source  = "hashicorp/archive"
       version = "~> 2.4"

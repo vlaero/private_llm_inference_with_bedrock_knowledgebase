@@ -276,25 +276,12 @@ resource "aws_kinesis_firehose_delivery_stream" "audit" {
     # slower and more expensive for the same content.
     compression_format = "GZIP"
 
-    buffering_hints {
-      interval_in_seconds = var.buffer_interval_seconds
-      size_in_mbs         = var.buffer_size_mbs
-    }
-
-    # Buffer encryption. When a customer-managed key is supplied it is used
-    # here AND as the destination bucket's default key, so the record is
-    # encrypted with the same key from producer to S3 object. When null, this
-    # block is omitted and Firehose uses an AWS-owned CMK, which still
-    # encrypts at rest -- the difference is key custody and the audit trail
-    # in CloudTrail, not whether encryption happens.
-    dynamic "server_side_encryption" {
-      for_each = var.kms_key_arn == null ? [] : [1]
-      content {
-        enabled  = true
-        key_type = "CUSTOMER_MANAGED_CMK"
-        key_arn  = var.kms_key_arn
-      }
-    }
+    # Buffering is two flat arguments on extended_s3_configuration, not a
+    # buffering_hints block: the provider flattens the API's BufferingHints
+    # structure into buffering_interval / buffering_size.
+    # buffering_interval is 0-900 seconds, buffering_size 1-128 MB.
+    buffering_interval = var.buffer_interval_seconds
+    buffering_size     = var.buffer_size_mbs
 
     cloudwatch_logging_options {
       enabled         = true
@@ -307,6 +294,24 @@ resource "aws_kinesis_firehose_delivery_stream" "audit" {
     # path, and the producer owns its own JSON schema.
   }
 
+  # Stream-level encryption, which is a TOP-LEVEL block on this resource
+  # rather than a child of extended_s3_configuration. The provider separates
+  # the delivery stream's own ServerSideEncryption setting (here) from
+  # encryption of the delivered S3 objects (the bucket's default encryption,
+  # which this module sets from the same var.kms_key_arn).
+  #
+  # When null the block is omitted and Firehose uses an AWS-owned CMK, which
+  # still encrypts at rest -- the difference is key custody and the CloudTrail
+  # audit trail, not whether encryption happens.
+  dynamic "server_side_encryption" {
+    for_each = var.kms_key_arn == null ? [] : [1]
+    content {
+      enabled  = true
+      key_type = "CUSTOMER_MANAGED_CMK"
+      key_arn  = var.kms_key_arn
+    }
+  }
+
   tags = merge(var.tags, {
     Purpose = "Sanitised LLM prompt/response audit log"
   })
@@ -315,4 +320,62 @@ resource "aws_kinesis_firehose_delivery_stream" "audit" {
     aws_iam_role_policy.firehose,
     aws_cloudwatch_log_group.firehose,
   ]
+}
+
+# ---------------------------------------------------------------------------
+# Delivery alarm
+# ---------------------------------------------------------------------------
+#
+# Detects the half of the audit path this module can see: Firehose accepted the
+# record and then failed to put it to S3. The causes are all bucket-side -- a
+# changed bucket policy, a deleted bucket, a denied customer-managed KMS key,
+# a lifecycle rule deleting the destination prefix.
+#
+# The other half -- the producer never reaching Firehose at all -- cannot be
+# detected here, because a record that is never sent moves no metric in this
+# namespace. That one is watched in
+# modules/workloads/litellm-gateway/audit-alarms.tf.
+#
+# WHY Minimum AND A THRESHOLD OF 1
+#
+# DeliveryToS3.Success is reported per minute as 1 when every record in that
+# minute was delivered and 0 when one or more was not. It is not a percentage
+# and it is not a count, so:
+#
+#   Maximum < 1   would only fire if EVERY datapoint in the window were 0,
+#                 i.e. five consecutive failing minutes. A single losing
+#                 minute inside an otherwise healthy window would be missed.
+#   Average < 1   would fire correctly but the value carries no information
+#                 about how many records were affected.
+#   Minimum < 1   fires if ANY minute in the window reported a failure, which
+#                 is the intended sensitivity for an audit trail.
+#
+# period 300 aggregates five 1-minute datapoints, so the minimum covers the
+# whole window rather than a single sample.
+resource "aws_cloudwatch_metric_alarm" "delivery_unsuccessful" {
+  alarm_name        = "${local.delivery_stream_name}-delivery-unsuccessful"
+  alarm_description = "Firehose failed to deliver at least one audit record to S3. The record has NOT been lost silently: it is either retried or written under the errors/ prefix, where the error-type sub-prefix names the cause. Check the delivery stream's log group /aws/kinesisfirehose/${local.delivery_stream_name} and the bucket policy or KMS grant on ${local.bucket_name}."
+
+  namespace   = "AWS/Firehose"
+  metric_name = "DeliveryToS3.Success"
+
+  dimensions = {
+    DeliveryStreamName = local.delivery_stream_name
+  }
+
+  statistic           = "Minimum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "LessThanThreshold"
+
+  # A stream with no traffic emits no datapoints. That is the healthy idle
+  # case, not a failure, and treating it as breaching would leave the alarm in
+  # ALARM for every quiet period.
+  treat_missing_data = "notBreaching"
+
+  alarm_actions = var.alarm_sns_topic_arns
+  ok_actions    = var.alarm_sns_topic_arns
+
+  tags = var.tags
 }

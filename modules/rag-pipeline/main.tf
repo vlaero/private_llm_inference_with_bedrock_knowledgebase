@@ -18,6 +18,34 @@ locals {
   golden_dataset_key    = replace(var.golden_dataset_s3_uri, "s3://${local.golden_dataset_bucket}/", "")
   golden_dataset_arn    = "arn:aws:s3:::${local.golden_dataset_bucket}/${local.golden_dataset_key}"
 
+  # Same derivation for the optional second dataset.
+  #
+  # try() rather than a null test before the regex: regex() raises on a null
+  # input instead of returning null, so a guarded form would need the test
+  # wrapped around a call that still reads backwards next to
+  # golden_dataset_bucket above. try() has the same effect in one expression
+  # and additionally turns a malformed URI into null -- which the root's
+  # validation already rejects earlier, so it cannot reach here in practice.
+  #
+  # A null bucket makes key and arn null too, and every consumer below
+  # (the IAM resource list, the separation guard, the Lambda environment)
+  # treats null as "no second dataset" without a further test.
+  out_of_corpus_dataset_bucket = try(regex("^s3://([^/]+)/", var.out_of_corpus_dataset_s3_uri)[0], null)
+  out_of_corpus_dataset_key = (
+    local.out_of_corpus_dataset_bucket == null
+    ? null
+    : replace(
+        var.out_of_corpus_dataset_s3_uri,
+        "s3://${local.out_of_corpus_dataset_bucket}/",
+        ""
+      )
+  )
+  out_of_corpus_dataset_arn = (
+    local.out_of_corpus_dataset_bucket == null
+    ? null
+    : "arn:aws:s3:::${local.out_of_corpus_dataset_bucket}/${local.out_of_corpus_dataset_key}"
+  )
+
   ##########################################################################
   # Golden-dataset separation guard
   ##########################################################################
@@ -41,6 +69,26 @@ locals {
     && (
       var.ingestion_prefix == ""
       || startswith(local.golden_dataset_key, var.ingestion_prefix)
+    )
+  )
+
+  # Same guard for the optional second dataset. The consequence is different
+  # from the golden case: not self-scoring, but a false over-retrieval
+  # signal. An embedded out-of-corpus set becomes answerable, the items that
+  # should return zero citations start returning citations, and the ungrounded
+  # pass rate falls -- which reads as "the retriever grounds everything"
+  # rather than "the test set was ingested". Guarded on null via
+  # out_of_corpus_in_ingestion_bucket so a deployment without the variable
+  # short-circuits to false here and the precondition below passes.
+  out_of_corpus_in_ingestion_bucket = (
+    local.out_of_corpus_dataset_bucket != null
+    && local.out_of_corpus_dataset_bucket == var.ingestion_bucket_name
+  )
+  out_of_corpus_inside_ingestion_prefix = (
+    local.out_of_corpus_in_ingestion_bucket
+    && (
+      var.ingestion_prefix == ""
+      || startswith(local.out_of_corpus_dataset_key, var.ingestion_prefix)
     )
   )
 
@@ -116,15 +164,44 @@ locals {
 # the corpus. An error here names both paths and costs nothing.
 resource "terraform_data" "validate_golden_dataset_separation" {
   input = {
-    golden_uri       = var.golden_dataset_s3_uri
-    ingestion_bucket = var.ingestion_bucket_name
-    ingestion_prefix = var.ingestion_prefix
+    golden_uri        = var.golden_dataset_s3_uri
+    # Included so the guards below re-fire when the optional dataset changes,
+    # not only when the primary one does.
+    out_of_corpus_uri = var.out_of_corpus_dataset_s3_uri
+    ingestion_bucket  = var.ingestion_bucket_name
+    ingestion_prefix  = var.ingestion_prefix
   }
 
   lifecycle {
     precondition {
       condition     = !local.golden_inside_ingestion_prefix
       error_message = "The golden dataset '${var.golden_dataset_s3_uri}' is inside the ingestion scope 's3://${var.ingestion_bucket_name}/${var.ingestion_prefix}'. Its reference answers would be embedded into the knowledge base and become retrievable, so the evaluation would score the pipeline against its own corpus. Move the dataset to a prefix outside the ingestion scope (e.g. s3://${var.ingestion_bucket_name}/golden/...) and keep the corpus under a dedicated prefix (e.g. documents/), or keep the dataset in a separate bucket."
+    }
+
+    precondition {
+      # A SECOND precondition rather than extending the first, so a failure
+      # names the dataset at fault.
+      #
+      # THE MESSAGE MUST BE TOTAL, and an earlier revision was not. It used
+      #
+      #   coalesce(var.out_of_corpus_dataset_s3_uri, "")
+      #
+      # on the reasoning that this only rendered on failure, where the URI is
+      # necessarily non-null. That is not what happens: the expression is
+      # evaluated while planning the resource even though the condition
+      # passes, and coalesce() skips null AND the empty string, so with the
+      # variable unset -- the default, and every existing deployment -- both
+      # arguments are discarded and the call itself fails:
+      #
+      #   Call to function "coalesce" failed: no non-null, non-empty-string
+      #   arguments.
+      #
+      # The plan dies before the guard it belongs to is consulted, so the
+      # optional second dataset could not be left unset at all. A ternary has
+      # no such constraint: it yields "" for a null variable and the URI
+      # otherwise, whatever order things are evaluated in.
+      condition     = !local.out_of_corpus_inside_ingestion_prefix
+      error_message = "The out-of-corpus dataset '${var.out_of_corpus_dataset_s3_uri == null ? "" : var.out_of_corpus_dataset_s3_uri}' is inside the ingestion scope 's3://${var.ingestion_bucket_name}/${var.ingestion_prefix}'. Its questions would be embedded and become retrievable, so the items that should return zero citations would start returning citations and the ungrounded pass rate would fall -- reading as catastrophic over-retrieval when the test set was simply ingested. Move the dataset outside the ingestion scope, or to a separate bucket. Null (the default) disables this check."
     }
   }
 }
@@ -322,6 +399,59 @@ resource "aws_cloudwatch_event_target" "to_sqs" {
   arn       = aws_sqs_queue.ingestion_events.arn
 }
 
+############################################################################
+# Lambda log groups
+############################################################################
+# Declared explicitly so they carry a retention policy.
+#
+# Without these each runtime creates its own group on first invocation, and the
+# default there is no expiry at all -- CloudWatch keeps those logs forever.
+# Every other log group in this repository sets a retention, including
+# aws_cloudwatch_log_group.sfn further down this file.
+#
+# for_each rather than three resources: the names are derived from one variable
+# and the only per-function difference is the suffix. Keeping them in a map also
+# gives the import commands a stable key.
+#
+# The address MUST carry the module prefix when run from the repository root.
+# This resource lives in module.rag_pipeline rather than in the root module, and
+# tofu resolves import addresses relative to the root, so the short form fails
+# with "resource address does not exist in the configuration" even though the
+# resource is right there in this file:
+#
+#   tofu import 'module.rag_pipeline.aws_cloudwatch_log_group.lambda["evaluate"]' \
+#     /aws/lambda/<name_prefix>-evaluate
+#
+# Import only groups that already exist. A Lambda creates its log group on
+# first invocation, so a function that has never run has none, and the import
+# fails with "Cannot import non-existent remote object" -- skip it in that case
+# and let the apply create it with the retention above.
+#
+# The functions' IAM policies keep logs:CreateLogGroup. The runtime still calls
+# it, and the call is a no-op once the group exists, so removing the grant would
+# be a second change with no benefit -- and would break any function whose group
+# was deleted out of band.
+#
+# A separate locals block from the one at the top of this file: that one is
+# about evaluation-model resolution and would be harder to read with an
+# unrelated map appended to it.
+locals {
+  lambda_log_group_names = {
+    start_pipeline = "${var.name_prefix}-start-kb-pipeline"
+    discover_job   = "${var.name_prefix}-discover-job"
+    evaluate       = "${var.name_prefix}-evaluate"
+  }
+}
+
+resource "aws_cloudwatch_log_group" "lambda" {
+  for_each = local.lambda_log_group_names
+
+  name              = "/aws/lambda/${each.value}"
+  retention_in_days = var.lambda_log_retention_days
+
+  tags = var.tags
+}
+
 # Lambda that starts Step Functions
 data "archive_file" "start_pipeline" {
   type        = "zip"
@@ -399,7 +529,19 @@ resource "aws_lambda_function" "start_pipeline" {
     }
   }
 
-  depends_on = [aws_iam_role_policy.lambda_start]
+  # The only function in this module that previously lacked this, so it alone
+  # was missing the Owner and Team tags that come from var.tags rather than
+  # from the provider's default_tags.
+  tags = var.tags
+
+  # Depends on its log group so Terraform creates the group -- with the
+  # retention above -- before the runtime can create one implicitly. Without
+  # this the two race, and if the runtime wins, the Terraform create fails with
+  # ResourceAlreadyExistsException naming a group it never made.
+  depends_on = [
+    aws_iam_role_policy.lambda_start,
+    aws_cloudwatch_log_group.lambda["start_pipeline"],
+  ]
 }
 
 # Event source mapping
@@ -637,7 +779,10 @@ resource "aws_lambda_function" "discover_job" {
     }
   }
 
-  depends_on = [aws_iam_role_policy.discover_job]
+  depends_on = [
+    aws_iam_role_policy.discover_job,
+    aws_cloudwatch_log_group.lambda["discover_job"],
+  ]
 
   tags = var.tags
 }
@@ -752,6 +897,21 @@ resource "aws_sfn_state_machine" "ingest_evaluate" {
     discover_job_lambda_arn = jsonencode(aws_lambda_function.discover_job.arn)
     golden_dataset_uri      = jsonencode(var.golden_dataset_s3_uri)
     results_prefix          = jsonencode(var.results_prefix)
+    # Two new inputs for the optional second evaluation:
+    #
+    #   out_of_corpus_dataset_uri   a JSON string (or JSON null) for
+    #                               RunOutOfCorpusEvaluation's Payload. The
+    #                               Task is never entered when the flag below
+    #                               is false, so a null literal there is inert.
+    #   out_of_corpus_enabled       a JSON boolean. Interpolated into
+    #                               InitOutOfCorpusCheck's Result, which
+    #                               CheckOutOfCorpusConfigured tests with
+    #                               BooleanEquals.
+    #
+    # Both derive from the same variable that gates the Terraform resources,
+    # so the definition and the IAM/environment cannot disagree.
+    out_of_corpus_dataset_uri = jsonencode(var.out_of_corpus_dataset_s3_uri)
+    out_of_corpus_enabled     = jsonencode(var.out_of_corpus_dataset_s3_uri != null)
   })
 
   logging_configuration {
@@ -813,8 +973,15 @@ resource "aws_iam_role_policy" "evaluate" {
       },
 
       # -------------------------------------------------
-      # Read the golden dataset. Pinned to the exact object derived from
-      # var.golden_dataset_s3_uri — see local.golden_dataset_arn.
+      # Read the golden dataset(s). Pinned to the exact objects derived from
+      # var.golden_dataset_s3_uri and (when present)
+      # var.out_of_corpus_dataset_s3_uri — see the locals above.
+      #
+      # compact() drops the null when the optional dataset is unset, so the
+      # statement stays scoped to exactly one object in that case rather than
+      # being emitted with an empty resource entry (which IAM rejects at
+      # apply anyway, but with a message that names neither the variable nor
+      # the SID).
       # -------------------------------------------------
       {
         Sid    = "ReadGoldenDataset"
@@ -823,7 +990,10 @@ resource "aws_iam_role_policy" "evaluate" {
           "s3:GetObject",
           "s3:GetObjectVersion"
         ]
-        Resource = [local.golden_dataset_arn]
+        Resource = compact([
+          local.golden_dataset_arn,
+          local.out_of_corpus_dataset_arn,
+        ])
       },
 
       # -------------------------------------------------
@@ -866,6 +1036,36 @@ resource "aws_iam_role_policy" "evaluate" {
         ]
         Resource = [
           "arn:aws:bedrock:${var.aws_region}:${data.aws_caller_identity.current.account_id}:knowledge-base/${var.knowledge_base_id}"
+        ]
+      },
+
+      # -------------------------------------------------
+      # Read the ingestion job that produced the corpus, so the report can
+      # carry its statistics in metadata.ingestion_job.
+      #
+      # bedrock:GetIngestionJob is on the bedrock-agent control plane, not
+      # bedrock-agent-runtime -- a different API from the two actions above.
+      # The handler calls it once per invocation and records status, startedAt,
+      # updatedAt and statistics; numberOfDocumentsScanned in that statistics
+      # object is the corpus document count, because every ingestion job
+      # re-syncs the whole data source regardless of what triggered it. That
+      # is what makes two reports comparable on document count from the files
+      # alone instead of by rerunning verify_ingestion.sh section 2 beside
+      # them.
+      #
+      # Both ARNs, matching the state-machine role's StartAndGetIngestionJob:
+      # some accounts authorise the data-source path, some only the
+      # knowledge-base ARN. Without the grant the handler gets AccessDenied,
+      # which it catches into metadata.ingestion_job {"unavailable": ...} --
+      # a report that cannot show its corpus state, rather than a failed run.
+      # -------------------------------------------------
+      {
+        Sid    = "ReadIngestionJob"
+        Effect = "Allow"
+        Action = ["bedrock:GetIngestionJob"]
+        Resource = [
+          "arn:aws:bedrock:${var.aws_region}:${data.aws_caller_identity.current.account_id}:knowledge-base/${var.knowledge_base_id}",
+          "arn:aws:bedrock:${var.aws_region}:${data.aws_caller_identity.current.account_id}:knowledge-base/${var.knowledge_base_id}/data-source/${var.data_source_id}"
         ]
       },
 
@@ -934,24 +1134,59 @@ resource "aws_lambda_function" "evaluate" {
   source_code_hash = data.archive_file.evaluate.output_base64sha256
 
   environment {
-    variables = {
-      KNOWLEDGE_BASE_ID    = var.knowledge_base_id
-      EVALUATION_MODEL_ARN = local.evaluation_model_arn
-      GOLDEN_DATASET_URI   = var.golden_dataset_s3_uri
-      RESULTS_BUCKET       = local.results_bucket_name
-      RESULTS_PREFIX       = var.results_prefix
-      # Threaded into knowledgeBaseConfiguration.retrievalConfiguration so the
-      # evaluation retrieves the same number of chunks as an ad-hoc probe.
-      # Recorded in each report so a change does not silently move the
-      # avg_token_overlap baseline.
-      EVALUATION_NUMBER_OF_RESULTS = tostring(var.evaluation_number_of_results)
-    }
+    variables = merge(
+      {
+        # DATA_SOURCE_ID is the fallback for an ad-hoc invoke whose event
+        # carries no data_source_id. The ASL passes both ids in the Payload for
+        # RunEvaluation and RunOutOfCorpusEvaluation; the handler uses them to
+        # read the ingestion job's statistics into metadata.ingestion_job,
+        # which is what makes two reports comparable on document count.
+        KNOWLEDGE_BASE_ID    = var.knowledge_base_id
+        DATA_SOURCE_ID       = var.data_source_id
+        EVALUATION_MODEL_ARN = local.evaluation_model_arn
+        GOLDEN_DATASET_URI   = var.golden_dataset_s3_uri
+        RESULTS_BUCKET       = local.results_bucket_name
+        RESULTS_PREFIX       = var.results_prefix
+        # Threaded into knowledgeBaseConfiguration.retrievalConfiguration so the
+        # evaluation retrieves the same number of chunks as an ad-hoc probe.
+        # Recorded in each report so a change does not silently move the
+        # avg_token_overlap baseline.
+        EVALUATION_NUMBER_OF_RESULTS = tostring(var.evaluation_number_of_results)
+      },
+      # Omitted entirely when null rather than set to an empty string. An
+      # empty value would read as "configured but blank" in the console, and
+      # the root's validation rejects it anyway: the URI pattern requires at
+      # least one character after the bucket's "/".
+      #
+      # SET FOR VISIBILITY, NOT AS A FALLBACK. The ASL passes the URI in
+      # RunOutOfCorpusEvaluation's own Payload, so handler() never reads this
+      # variable -- it reads event["golden_dataset_uri"] and falls back to
+      # GOLDEN_DATASET_URI, which is the IN-CORPUS dataset. An earlier
+      # revision of this comment claimed the handler used this as a fallback
+      # for an ad-hoc invoke that omitted golden_dataset_uri. It does not, and
+      # an invoke relying on that would silently evaluate the in-corpus file a
+      # second time: the report would carry dataset_kind "in_corpus", no
+      # behaviour_breakdown, and a -ingestion- filename, which reads as "the
+      # second evaluation did not run" rather than as "it ran against the
+      # wrong dataset".
+      #
+      # What it IS good for is the console and section 7 of
+      # scripts/verify_ingestion.sh, where reading the resolved value back is
+      # how a deployment confirms the variable reached the plan at all -- the
+      # ASL gate is decided at plan time, so a value set after an apply has no
+      # effect until the next one.
+      var.out_of_corpus_dataset_s3_uri == null ? {} : {
+        OUT_OF_CORPUS_DATASET_URI = var.out_of_corpus_dataset_s3_uri
+      },
+    )
   }
 
   vpc_config {
     subnet_ids         = var.vpc_subnet_ids
     security_group_ids = var.vpc_security_group_ids
   }
+
+  tags = var.tags
 
   # IAM must be in place before the Lambda is created — otherwise the first
   # apply can succeed for the function and only fail later, at invocation,
@@ -960,6 +1195,7 @@ resource "aws_lambda_function" "evaluate" {
     aws_iam_role_policy.evaluate,
     aws_iam_role_policy_attachment.evaluate_vpc_access,
     terraform_data.validate_golden_dataset_separation,
+    aws_cloudwatch_log_group.lambda["evaluate"],
   ]
 }
 

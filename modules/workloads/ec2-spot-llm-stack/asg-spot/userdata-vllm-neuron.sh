@@ -86,11 +86,11 @@ if [ -f /etc/os-release ]; then
     echo "Amazon Linux detected"
     # Optimization: Accelerate network mirror downloads
     echo "max_parallel_downloads=10" >> /etc/dnf/dnf.conf
-    
+
     dnf update -y
     dnf install -y jq curl-minimal docker
     systemctl enable --now docker
-    
+
     # === Neuron SDK Installation (if missing) ===
     echo "Checking for AWS Neuron components..."
     if ! command -v neuron-ls &> /dev/null || ! ls /dev/neuron* > /dev/null 2>&1; then

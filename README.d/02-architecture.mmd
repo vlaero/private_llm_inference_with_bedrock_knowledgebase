@@ -74,9 +74,18 @@ flowchart TB
 
   ALB -->|"forward :4000"| Task
   Task -->|"llm_port"| ASG
-  Task -->|"ApplyGuardrail"| Guardrail
-  Task -->|"RetrieveAndGenerate"| KB
-  Task -->|"PutRecordBatch"| Firehose
+  Task -->|"ApplyGuardrail (prompt + response)"| Guardrail
+  %% Retrieve, not RetrieveAndGenerate, and only for the local-grounded model
+  %% entry. LiteLLM's vector store registry calls the knowledge base's
+  %% Retrieve, prepends the chunks, then dispatches to the self-hosted model,
+  %% so generation stays on the GPU. See "Knowledge-base retrieval" in
+  %% README.d/03-architecture.md. A request to `local` never takes this edge.
+  Task -->|"Retrieve (via VPCE)"| KB
+  %% PutRecord, singular -- not PutRecordBatch. The callback emits one object
+  %% per call and appends its own trailing newline; the batch form inserts
+  %% separators BETWEEN records, so switching would not change the delivered
+  %% shape. See the Audit log section in README.d/13-operations.md.
+  Task -->|"PutRecord"| Firehose
   Task -->|"ECR, secrets, logs 443"| VPCE
 
   Firehose -->|"GZIP objects"| Audit

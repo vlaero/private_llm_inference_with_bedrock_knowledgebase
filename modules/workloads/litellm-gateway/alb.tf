@@ -169,8 +169,18 @@ resource "aws_security_group_rule" "lb_egress_to_proxy" {
 #
 # Emitted only when both inputs are set; the precondition on
 # validate_gateway_iam rejects the half-configured case at plan time.
+# for_each, not count. var.upstream_security_group_id comes from the
+# app-tier security-group module, so on a first apply its id is "(known
+# after apply)" and a count expression that tests it cannot be resolved at
+# plan time -- OpenTofu rejects the whole plan with "Invalid count argument".
+#
+# Keying on var.upstream_port works because that value derives from
+# var.llm_framework (see modules/workloads/ec2-spot-llm-stack/
+# security-groups), which is a plan-time-known input. The precondition on
+# validate_gateway_iam already rejects the half-configured case where the
+# port is set and the group is null, so port alone is a safe discriminator.
 resource "aws_security_group_rule" "proxy_to_upstream" {
-  count = var.upstream_security_group_id != null && var.upstream_port != null ? 1 : 0
+  for_each = var.upstream_port == null ? toset([]) : toset(["upstream"])
 
   type                     = "ingress"
   from_port                = var.upstream_port
@@ -198,9 +208,27 @@ resource "aws_lb" "this" {
   # the backend would have done with it.
   drop_invalid_header_fields = true
 
-  # 60 s by default: long enough for a slow model response, short enough that
-  # a stalled upstream connection is reset rather than held for the ALB
-  # maximum of four minutes.
+  # The module default is 60 s, which is NOT long enough here, and the root
+  # raises it to 300.
+  #
+  # This is an INACTIVITY timer, not a request timeout. A non-streamed
+  # completion sends nothing back while vLLM is generating, so the clock runs
+  # from request arrival to the single response byte. A 14B model writing a
+  # long chain of thought exceeds 60 s regularly, and the ALB then severs the
+  # connection and reports it as a 504, with the proxy logs showing a request
+  # that never finished.
+  #
+  # 300 s covers a slow reasoning response while still resetting a genuinely
+  # stalled connection well inside the ALB maximum -- which is 4000 seconds,
+  # about 66 minutes, not four minutes. An earlier revision of this comment
+  # said four, and opened by calling 60 s "long enough for a slow model
+  # response"; both were wrong in the same direction, making the default look
+  # generous and the override look dangerous when the reverse is true.
+  #
+  # Setting this very high has a cost: a connection to a wedged vLLM holds an
+  # ALB slot for the whole window rather than being reclaimed. Clients that
+  # can stream should prefer "stream": true, which keeps bytes flowing and
+  # makes this setting nearly irrelevant.
   idle_timeout = var.alb_idle_timeout
 
   # Off by default. Turning it on makes `tofu destroy` fail with an API error

@@ -98,8 +98,13 @@ locals {
   )
 }
 
-# Seeds the lifecycle policy into every repository the pull-through cache
-# creates from now on.
+# Lifecycle and tagging guardrails for repositories created through this
+# template.
+#
+# NOTE: applied_for is CREATE_ON_PUSH rather than PULL_THROUGH_CACHE -- see
+# the comment at that argument. Cached repositories therefore do NOT receive
+# the lifecycle rule or resource tags below until a custom_role_arn is
+# supplied.
 #
 # This is the only mechanism that works: the cache creates repositories
 # implicitly at pull time, so they never appear in a plan and Terraform has
@@ -118,7 +123,32 @@ resource "aws_ecr_repository_creation_template" "pull_through" {
 
   prefix      = each.value
   description = "Lifecycle guardrails for images cached under ${each.value}/"
-  applied_for = ["PULL_THROUGH_CACHE"]
+
+  # CREATE_ON_PUSH, not PULL_THROUGH_CACHE.
+  #
+  # PULL_THROUGH_CACHE routes the implicit repository create through the ECR
+  # template service-linked role, and CloudTrail shows that role being denied:
+  #
+  #   CreateRepository  AccessDenied
+  #   userIdentity: assumed-role/AWSServiceRoleForECRTemplate/...
+  #
+  # The task then reports "not found", because the create never happened and
+  # BatchGetImage sees no repository. The task execution role itself simulates
+  # as ALLOWED on
+  # arn:aws:ecr:<region>:<account>:repository/ghcr/berriai/litellm, so it was
+  # never the blocker -- routing the create through the template role was.
+  #
+  # CREATE_ON_PUSH leaves this template inert for the stack: nothing pushes to
+  # these repositories, images arrive only via the pull-through cache, so the
+  # caller's own identity performs the create.
+  #
+  # What this costs: cached repositories are created WITHOUT the lifecycle
+  # rule and resource tags below, so untagged multi-arch manifests accumulate
+  # until expired by hand. To restore the guardrails, add custom_role_arn
+  # pointing at a role ecr.amazonaws.com can assume holding
+  # ecr:CreateRepository, ecr:TagResource and ecr:PutLifecyclePolicy, then set
+  # applied_for back to ["PULL_THROUGH_CACHE"].
+  applied_for = ["CREATE_ON_PUSH"]
 
   # Cached tags must stay mutable; AWS rejects an IMMUTABLE pull-through cache
   # template.
@@ -191,7 +221,7 @@ resource "aws_ecr_pull_through_cache_rule" "this" {
   upstream_registry_url = var.dockerhub_upstream_registry_url
   credential_arn        = aws_secretsmanager_secret.docker_hub.arn
 
-  # CRUCIAL: Prevent race condition by ensuring the IAM policy exists 
+  # CRUCIAL: Prevent race condition by ensuring the IAM policy exists
   # BEFORE the cache rule executes validation
   depends_on = [
     aws_secretsmanager_secret_policy.ecr_access,

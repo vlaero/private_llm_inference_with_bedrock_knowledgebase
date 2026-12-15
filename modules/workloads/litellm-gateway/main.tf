@@ -12,9 +12,11 @@
 #
 # The IAM policies are the part that is easy to get subtly wrong and hard to
 # notice afterwards -- a grant that is one ARN too wide still works, so it
-# never surfaces as a failure. The eight preconditions on
-# validate_gateway_iam exist to turn the silent combinations into plan
-# errors.
+# never surfaces as a failure. The preconditions on validate_gateway_iam
+# exist to turn the silent combinations into plan errors. They are not
+# counted in this sentence on purpose: the number drifted four times as
+# preconditions were added, and a stale count in a comment is worse than no
+# count at all.
 #
 # TWO ROLES, NOT ONE.
 #
@@ -30,6 +32,26 @@
 
 data "aws_caller_identity" "current" {}
 data "aws_region" "current" {}
+
+# The configuration secret's current version.
+#
+# This exists because the previous gate could not work. It read
+# module.litellm_config_secret.version_written, which is
+# length(aws_secretsmanager_secret_version.this) > 0, and that resource has
+# count = var.config_json == null ? 0 : 1. Nothing sets config_json at the
+# root -- the secret is populated out of band with put-secret-value -- so the
+# flag was permanently false and the precondition could never pass no matter
+# what the operator did. The plan failed, so the secret was never created, so
+# there was nothing to populate: an unbreakable cycle.
+#
+# A data source reads what is actually in Secrets Manager, so it reflects the
+# out-of-band write. When the secret has no version, the read itself fails
+# with Secrets Manager's "can't find the specified secret value for staging
+# label: AWSCURRENT", which blocks the plan at the same point
+# the precondition was meant to.
+data "aws_secretsmanager_secret_version" "config" {
+  secret_id = var.config_secret_arn
+}
 
 locals {
   # Overridable, but derived by default. ecs.tf uses the same prefix for the
@@ -227,25 +249,108 @@ resource "aws_iam_role_policy" "task" {
       # to pass is module.guardrail.guardrail_arn -- the BASE ARN. The version
       # travels as a request parameter, and scoping this policy to
       # guardrail_version_arn would deny every call.
+      # ONE TERNARY PER STATEMENT, each yielding 0 or 1 element.
+      #
+      # A single ternary yielding 0 or 2 elements fails plan with
+      #
+      #   The "true" tuple has length 0, but the "false" tuple has length 2.
+      #
+      # because the two objects below have different attribute sets -- the
+      # first carries a Condition, the second must not -- so the false branch
+      # is a TUPLE of two distinct object types rather than a list, and an
+      # empty tuple cannot be converted to it. The audit and model-invocation
+      # blocks elsewhere in this policy are single ternaries and work because
+      # all their objects share one attribute set, which unifies to a list.
       var.guardrail_arn == null ? [] : [
         {
+          # ApplyGuardrail is the data-plane call. It is authorised against
+          # the guardrail ARN with NO version suffix; the version travels as a
+          # request parameter, so scoping to a version-scoped ARN denies every
+          # call.
+          #
+          # No aws:ResourceAccount condition, unlike the audit statement.
+          # Resource is already this account's specific guardrail ARN, so the
+          # condition added nothing -- and it is not free: a StringEquals
+          # condition whose key is absent from the request context evaluates
+          # to false, which is an implicit deny with no error naming the
+          # condition. simulate-principal-policy did not catch that, because
+          # it ignores Condition blocks unless given --context-entries.
           Sid      = "ApplyGuardrail"
           Effect   = "Allow"
           Action   = ["bedrock:ApplyGuardrail"]
           Resource = [var.guardrail_arn]
-          Condition = {
-            StringEquals = {
-              "aws:ResourceAccount" = local.account_id
-            }
-          }
+        },
+      ],
+
+      var.guardrail_arn == null ? [] : [
+        {
+          # GetGuardrail is the CONTROL-PLANE read, on bedrock.amazonaws.com
+          # rather than bedrock-runtime.amazonaws.com, and it is a separate
+          # authorisation from ApplyGuardrail.
+          #
+          # This was added on the theory that a post_call 403 was the missing
+          # resolve on this hook. It is kept because the read is legitimate and
+          # read-only, but it did NOT fix that failure and must not be cited as
+          # the remedy: with this statement in place, a boto3
+          # apply_guardrail(source=OUTPUT) from inside the task returned
+          # action=NONE while the same call from LiteLLM's post_call hook
+          # returned
+          #
+          #   {"error":{"message":"Bedrock guardrail request failed",
+          #             "type":"permission_error","code":"403"}}
+          #
+          # so IAM was not the cause. The cause was the model entry's api_key,
+          # which LiteLLM's guardrail hook reads as a Bedrock bearer token --
+          # see the api_key comment in scripts/write-litellm-config.sh and the
+          # guardrail row in README.d/13-operations.md. That is fixed, so this
+          # statement is not currently load-bearing for anything: it is kept
+          # because the read is legitimate and read-only.
+          #
+          # An earlier note here claimed the ~9 ms failure was "too fast for a
+          # round trip" and therefore raised client-side inside the image. That
+          # was wrong: over an interface endpoint in the same region, 9 ms is
+          # an ordinary round trip.
+          #
+          # Resource is "*", not var.guardrail_arn, for two reasons:
+          #
+          #   1. GetGuardrail is authorised against "*" regardless of the ARN
+          #      in the request, so a statement naming the concrete ARN
+          #      matches nothing. Confirmed by simulation on this deployment:
+          #      ApplyGuardrail evaluated as allowed on the guardrail ARN
+          #      while GetGuardrail evaluated as implicitDeny on the same
+          #      ARN. With Resource = "*" and no condition it simulates as
+          #      allowed. That does not by itself explain the hook: the 403
+          #      also cleared only after the proxy config was regenerated,
+          #      and an identical call under the same role always succeeded.
+          #      See the troubleshooting row in README.d/13-operations.md.
+          #   2. aws:ResourceAccount is not necessarily present on this
+          #      action, and a condition that cannot be satisfied fails the
+          #      statement without naming itself.
+          #
+          # Read-only, so the wider resource adds no write surface. The write
+          # path -- ApplyGuardrail -- stays scoped to var.guardrail_arn above.
+          Sid      = "ReadGuardrail"
+          Effect   = "Allow"
+          Action   = ["bedrock:GetGuardrail"]
+          Resource = ["*"]
         },
       ],
 
       # --- audit -----------------------------------------------------------
       # PutRecord and PutRecordBatch against the one delivery stream this
-      # stack owns. PutRecordBatch is what the proxy will actually use (one
-      # call per request rather than two); PutRecord is kept for the single
-      # retry path.
+      # stack owns.
+      #
+      # Only PutRecord is exercised. firehose_audit.py calls it once per
+      # request and appends its own trailing newline, so the batch form --
+      # which inserts separators BETWEEN records -- would not change the
+      # delivered shape. An earlier version of this comment had it backwards,
+      # claiming PutRecordBatch was the runtime path.
+      #
+      # PutRecordBatch is kept granted rather than removed: it is not a
+      # broadening of anything the callback could do differently, and dropping
+      # it would only be worth the change if a producer that genuinely needs
+      # the batch form is never wired. Tighten it in one line if that is
+      # settled.
       #
       # IAM cannot express "block on failure" versus "best effort" -- both
       # are the same two actions. var.audit_write_mode is exported for the
@@ -299,12 +404,19 @@ resource "aws_iam_role_policy" "task" {
       ] : [],
 
       # --- managed RAG ----------------------------------------------------
-      # Emitted only when a knowledge base is named. RetrieveAndGenerate
-      # invokes a generation model on the caller's behalf, and THAT call is
-      # not covered by the model_arns grant above unless the generation model
-      # is also listed there -- a detail that surfaces as a per-question
-      # AccessDenied rather than a failed request, so it is worth reading the
-      # variable description before wiring this.
+      # Emitted only when a knowledge base is named.
+      #
+      # The action the proxy actually exercises is bedrock:Retrieve, reached
+      # through the `local-grounded` model entry's vector_store_registry
+      # reference: LiteLLM retrieves chunks, prepends them to the conversation,
+      # then dispatches to the named model -- so generation runs on the
+      # self-hosted vLLM and bedrock:RetrieveAndGenerate is granted but unused
+      # by that route.
+      #
+      # It stays granted because a caller doing server-side RAG would need it,
+      # and because the model underneath is authorised separately from the
+      # knowledge base: that is the pairing validate_gateway_iam guards, and
+      # what model_arns has to cover.
       var.knowledge_base_id == null ? [] : [
         {
           Sid    = "KnowledgeBaseRetrieval"
@@ -318,6 +430,28 @@ resource "aws_iam_role_policy" "task" {
           ]
         },
       ],
+
+      # --- ECS Exec --------------------------------------------------------
+      # The four actions the SSM agent inside the task needs to open the
+      # control and data channels. Resource must be "*": these are not
+      # resource-scoped actions, and narrowing them simply denies.
+      #
+      # Gated on enable_execute_command so the capability and the permission
+      # cannot get out of step -- a service with Exec enabled and no
+      # ssmmessages grant fails at session start with an opaque timeout.
+      var.enable_execute_command ? [
+        {
+          Sid    = "EcsExec"
+          Effect = "Allow"
+          Action = [
+            "ssmmessages:CreateControlChannel",
+            "ssmmessages:CreateDataChannel",
+            "ssmmessages:OpenControlChannel",
+            "ssmmessages:OpenDataChannel",
+          ]
+          Resource = "*"
+        },
+      ] : [],
     )
   })
 }
@@ -332,11 +466,17 @@ resource "terraform_data" "validate_gateway_iam" {
     model_arns              = var.model_arns
     guardrail_arn           = var.guardrail_arn
     audit_stream_arn        = var.audit_delivery_stream_arn
+    # The callback needs both the ARN (for IAM) and the name (for PutRecord).
+    # Included so the pairing precondition below re-fires when either changes.
+    audit_stream_name = var.audit_delivery_stream_name
     # Included so that the RAG on/off switch always perturbs this resource.
-    # knowledge_base_id is the only input the fifth precondition tests, and a
-    # precondition is evaluated when its resource plans a change: leaving it
-    # out of this map means flipping it to null on an otherwise stable
-    # configuration produces no diff here and the guard may not re-fire.
+    # A precondition is evaluated when its resource plans a change, so keeping
+    # this here means toggling retrieval re-evaluates every guard below rather
+    # than only the ones whose own variable changed.
+    #
+    # No guard below tests this value on its own any more: the
+    # knowledge_base_id / enable_model_invocation pairing was removed. See the
+    # note where it used to be.
     knowledge_base_id = var.knowledge_base_id
     # Same reasoning for the upstream pair: supplying one without the other
     # is exactly the misconfiguration the new precondition exists to catch,
@@ -351,6 +491,14 @@ resource "terraform_data" "validate_gateway_iam" {
     # included so the guard below re-fires when either changes.
     create_cluster = var.create_cluster
     cluster_name   = var.cluster_name
+    # Included so the CPU/memory pairing guard below re-fires when either
+    # changes. Both are otherwise invisible to this resource.
+    task_cpu    = var.task_cpu
+    task_memory = var.task_memory
+    # lb.tf derives both the ALB and the target group name from this, and ELBv2
+    # caps both at 32 characters. Included so the length guard below re-fires
+    # when the prefix changes rather than only when something else does.
+    name_prefix = local.name_prefix
   }
 
   lifecycle {
@@ -391,21 +539,49 @@ resource "terraform_data" "validate_gateway_iam" {
     }
 
     precondition {
-      # RetrieveAndGenerate invokes a generation model on the caller's behalf,
-      # and that invocation is authorised against the MODEL, not the knowledge
-      # base. The KnowledgeBaseRetrieval statement grants bedrock:Retrieve and
-      # bedrock:RetrieveAndGenerate on the KB ARN, which cannot cover the model
-      # underneath it.
-      #
-      # So granting retrieval while model invocation is off produces a RAG
-      # route that authenticates, calls Bedrock, and is denied per request on
-      # the model -- a symptom that reads as a missing knowledge-base grant
-      # rather than a missing model one. Nothing else in this module can grant
-      # that model, which is what makes the combination unsatisfiable rather
-      # than merely risky.
-      condition     = var.knowledge_base_id == null || var.enable_model_invocation
-      error_message = "knowledge_base_id is set while enable_model_invocation = false. RetrieveAndGenerate invokes a generation model that this module can only grant through model_arns, so the RAG route would fail every request with AccessDenied on the model. Either set enable_model_invocation = true and add the generation model to model_arns (module.rag_pipeline.evaluation_model_arn, plus \"arn:aws:bedrock:*::foundation-model/*\" for a cross-region profile), or leave knowledge_base_id null for a self-hosted-only proxy."
+      # The ARN scopes the IAM grant; the name is what PutRecord takes. An
+      # ARN without a name produces a permitted write the callback never
+      # attempts, which looks exactly like a working audit path with no
+      # traffic. A name without an ARN produces a callback that tries and is
+      # denied, which reads as a broken stream rather than a missing grant.
+      condition = (
+        (var.audit_delivery_stream_arn == null) == (var.audit_delivery_stream_name == null)
+      )
+      error_message = "audit_delivery_stream_arn and audit_delivery_stream_name must be set together or left null together. The ARN scopes the firehose:PutRecord grant and the name is what the callback passes to PutRecord, so setting one without the other produces either a write that never happens or a write that is denied."
     }
+
+    # REMOVED, NOT RELAXED: knowledge_base_id required enable_model_invocation.
+    #
+    # The guard required model invocation whenever a knowledge base was named,
+    # on the grounds that RetrieveAndGenerate invokes a generation model
+    # authorised against the MODEL rather than the knowledge base. That is
+    # true of RetrieveAndGenerate. It is not the call this module makes.
+    #
+    # `local-grounded` calls bedrock:Retrieve and then dispatches to the
+    # self-hosted vLLM over the upstream security-group rule, so it needs
+    # neither InvokeModel nor model_arns. Measured rather than assumed: the
+    # route works and /v1/models lists it with model invocation granted solely
+    # for the evaluate Lambda's ARN.
+    #
+    # So the pairing rejected a configuration that is valid -- a proxy with a
+    # knowledge base and no Bedrock model invocation -- and told the operator
+    # to add a grant for a call nothing here makes. It was left in place for
+    # several revisions on the argument that relaxing an IAM precondition is a
+    # behaviour change; the counter-argument is that the change it was making
+    # was to fail a correct plan, which is worse than the risk of a caller
+    # wiring RetrieveAndGenerate through this module without model_arns.
+    #
+    # There is no narrower condition available: nothing at plan time
+    # distinguishes "this proxy only Retrieves" from "this proxy might later
+    # RetrieveAndGenerate", and inferring intent from a knowledge base id is
+    # exactly what produced the false failure.
+    #
+    # What a caller doing RetrieveAndGenerate through this proxy still needs is
+    # documented where it belongs -- knowledge_base_id and model_arns in
+    # variables.tf state that model invocation plus a model ARN is required for
+    # that path, and that the symptom is a per-question AccessDenied inside an
+    # otherwise successful request. A plan-time refusal that fires for every
+    # Retrieve-only deployment is not the right place to say it.
 
     precondition {
       # upstream_security_group_id and upstream_port drive a single ingress
@@ -422,9 +598,19 @@ resource "terraform_data" "validate_gateway_iam" {
       # The config secret is provisioned as a container only, and is populated
       # out of band. An empty secret produces a task that starts, fails at
       # config parse, and is rolled back by the circuit breaker -- a failure
-      # that costs minutes and names the wrong subsystem. This moves it to
-      # plan time and names the command.
-      condition     = var.config_secret_version_written
+      # that costs minutes and names the wrong subsystem.
+      #
+      # Testing the data source rather than var.config_secret_version_written:
+      # that variable is computed from a Terraform-managed
+      # aws_secretsmanager_secret_version that this stack never creates, so it
+      # is false forever. See the comment above
+      # data.aws_secretsmanager_secret_version.config. The OR is kept so the
+      # Terraform-managed path still satisfies the guard if a caller ever sets
+      # config_json on the secret module.
+      condition = (
+        var.config_secret_version_written
+        || data.aws_secretsmanager_secret_version.config.version_id != null
+      )
       error_message = "The LiteLLM configuration secret has no version, so the task would start and fail at config parse. Populate it first: aws secretsmanager put-secret-value --secret-id <name> --secret-string file://litellm-config.yaml (the name is the litellm_config_secret_name root output). See modules/platform/litellm-config-secret for why this is not managed by Terraform."
     }
 
@@ -435,6 +621,58 @@ resource "terraform_data" "validate_gateway_iam" {
       # names the lookup rather than the variable that needs setting.
       condition     = var.create_cluster || var.cluster_name != null
       error_message = "create_cluster = false requires cluster_name. ecs.tf looks the cluster up by name through a data source, so a null name fails there rather than here."
+    }
+
+    precondition {
+      # Fargate accepts a small closed set of CPU/memory pairs and rejects
+      # anything else at apply with "Invalid combination of CPU and memory",
+      # which names neither variable and arrives after the plan has
+      # succeeded. var.task_memory's description already tabulates the rules;
+      # this encodes them.
+      #
+      # Written arithmetically rather than as a list of pairs because the
+      # upper CPU sizes have wide ranges: 4096 runs 8192-30720 in 1024 steps,
+      # 8192 runs 16384-61440 in 4096 steps, 16384 runs 32768-122880 in 8192
+      # steps. A literal set would be 60-odd entries and would drift the first
+      # time anyone edited it by hand.
+      condition = (
+        (var.task_cpu == 256 && contains([512, 1024, 2048], var.task_memory)) ||
+        (var.task_cpu == 512 && var.task_memory >= 1024 && var.task_memory <= 4096 && var.task_memory % 1024 == 0) ||
+        (var.task_cpu == 1024 && var.task_memory >= 2048 && var.task_memory <= 8192 && var.task_memory % 1024 == 0) ||
+        (var.task_cpu == 2048 && var.task_memory >= 4096 && var.task_memory <= 16384 && var.task_memory % 1024 == 0) ||
+        (var.task_cpu == 4096 && var.task_memory >= 8192 && var.task_memory <= 30720 && var.task_memory % 1024 == 0) ||
+        (var.task_cpu == 8192 && var.task_memory >= 16384 && var.task_memory <= 61440 && var.task_memory % 4096 == 0) ||
+        (var.task_cpu == 16384 && var.task_memory >= 32768 && var.task_memory <= 122880 && var.task_memory % 8192 == 0)
+      )
+      error_message = "task_cpu = ${var.task_cpu} and task_memory = ${var.task_memory} is not a valid Fargate pair. Valid: 256 CPU with 512/1024/2048; 512 with 1024-4096 in 1024 steps; 1024 with 2048-8192 in 1024 steps; 2048 with 4096-16384 in 1024 steps; 4096 with 8192-30720 in 1024 steps; 8192 with 16384-61440 in 4096 steps; 16384 with 32768-122880 in 8192 steps."
+    }
+
+    precondition {
+      # alb.tf names both resources by concatenation rather than by
+      # name_prefix, because aws_lb_target_group.name_prefix is capped at six
+      # characters -- too short to carry <project>-<environment> -- and the
+      # ALB's sibling has to stay legible. The cost of that choice is these
+      # names are not truncation-safe:
+      #
+      #   aws_lb.this.name               "${local.name_prefix}-alb"
+      #   aws_lb_target_group.this.name  "${local.name_prefix}-tg"
+      #
+      # ELBv2 caps both fields at 32 characters. The default prefix is 25
+      # characters for the myapp-dyn / dev-dyn pair, so -alb lands at 29 and
+      # fits with three characters to spare. A project or environment pair
+      # four characters longer fails at apply with
+      #
+      #   ValidationError: name must contain only alphanumeric characters or
+      #   hyphens, must not begin or end with a hyphen, and must be no more
+      #   than 32 characters
+      #
+      # which names neither this variable nor the arithmetic that produced it,
+      # and arrives after a plan that looked clean.
+      #
+      # -alb rather than -tg because it is the longer suffix, so one test
+      # covers both.
+      condition     = length("${local.name_prefix}-alb") <= 32
+      error_message = "local.name_prefix = \"${local.name_prefix}\" produces a ${length("${local.name_prefix}-alb")}-character ALB name (\"${local.name_prefix}-alb\"), and ELBv2 caps both the load balancer and target group names at 32. Shorten var.project or var.environment, or set var.name_prefix explicitly to something shorter. The target group name is \"${local.name_prefix}-tg\", which is also over the limit whenever this fires."
     }
   }
 }

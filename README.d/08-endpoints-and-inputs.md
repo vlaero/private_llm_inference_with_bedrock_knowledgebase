@@ -56,16 +56,27 @@ a region that does not publish it should disable it explicitly.
 destination, and the LLM proxy layer in front of the inference port is its
 producer.
 
-The default `audit_write_mode` is `"blocking"`, meaning a failed audit write
-fails the request. Sending that write through NAT would make request success
-depend on the NAT gateway — a much stronger coupling than a routing detail,
-and the argument for the endpoint rather than the fallback.
+The default `audit_write_mode` is `"blocking"`, whose name implies that a
+failed audit write fails the request. **It does not** — that was measured with
+`scripts/verify-audit-blocking.sh`, which denied `firehose:PutRecord` and saw
+the request succeed anyway. So the original argument for this endpoint, that
+sending the write through NAT would couple request success to the NAT
+gateway, no longer applies.
 
-Nothing produces to the stream yet, so the endpoint currently carries no
-traffic. A deployment that is not yet running the proxy can recover the idle
-cost with `vpc_endpoints = { kinesis_firehose = false }`. As with every
-interface endpoint it shares the endpoint SG, so a caller whose security group
-is not registered there will see its traffic silently dropped until it is.
+The endpoint is still default-on for a weaker reason: it keeps audit writes on
+the private endpoint path, so there is one fewer hop at which a record can be
+lost. A lost record is now silent, which makes that reduction in risk more
+valuable than it was, not less.
+
+The proxy produces to the stream once it is serving: a Python callback writes
+one record per request. A deployment that is not running the proxy — or one
+whose audit bucket is deliberately idle — can recover the cost with
+`vpc_endpoints = { kinesis_firehose = false }`. Writes then fall back to NAT,
+and a write that fails is logged in either mode — `_on_failure()` prints
+`firehose_audit: record dropped` before the `blocking` branch re-raises — and
+in neither case does the request fail. As with every interface endpoint it
+shares the endpoint SG, so a caller whose security group is not registered
+there will see its traffic silently dropped until it is.
 
 Nine of the ten default-on endpoints are **Interface** endpoints, so at three
 AZs each that is 27 endpoint-AZ-hours per hour — about $197/month at $0.01 per
@@ -130,9 +141,24 @@ wholesale rather than merged key by key. Old per-endpoint flags such as
 | `rag_pipeline_name_prefix` | rag-pipeline | Name prefix for SQS, DLQ, Lambdas, state machine, log group |
 | `rag_pipeline_number_of_results` | 5 | Chunks `RetrieveAndGenerate` may ground each answer in |
 | `rag_pipeline_alarm_sns_topic_arns` | [] | Notification targets for the two pipeline alarms |
+| `audit_alarm_sns_topic_arns` | [] | Notification targets for the two audit alarms. Merged with the topic created by `create_alarm_topic` |
+| `create_alarm_topic` | false | Create an SNS topic and wire every alarm in the stack to it |
+| `alarm_email_subscriptions` | [] | Email recipients for that topic; AWS requires each to confirm before delivery, and deletes unconfirmed subscriptions after three days |
 | `evaluation_results_bucket_folder` | evaluation-results | Key prefix inside the results bucket |
 | `knowledge_base_evaluation_model_id` | (**no default**) | Foundation model, inference-profile ID, or full ARN for RetrieveAndGenerate |
 | `golden_dataset_s3_uri` | (**no default**) | S3 URI of the JSONL golden dataset. Must lie outside `ingestion_prefix` when both live in the documents bucket |
+| `out_of_corpus_dataset_s3_uri` | `null` | Optional second JSONL dataset — questions the corpus cannot answer — run automatically after the primary one on every pipeline execution. Items carry `expected_behaviour` (`ungrounded` passes on `citation_count == 0`, `grounded` on `citation_count >= 1`, anything else is `not_scoreable`), and the report gains `aggregate.behaviour_breakdown` and `metadata.dataset_kind`. Null omits the second invocation and its `s3:GetObject` grant entirely. Not a safety set: the evaluation path bypasses the guardrail, so a "should refuse" question measures the model rather than the control — see `README.d/13-operations.md` |
+| `litellm_image_tag` | `main-stable` | Tag of the LiteLLM image, resolved through the GHCR pull-through cache. That tag moves, so pin a release for a Terraform-reviewable diff |
+| `litellm_cpu_architecture` | `ARM64` | `ARM64` or `X86_64`, Fargate `runtime_platform` values. Fargate does not fall back: some `main-vX.Y.Z` tags are amd64-only, so a tag change may need this set to `X86_64` |
+| `litellm_task_cpu` | `1024` | Fargate CPU units. Must form a valid pair with `litellm_task_memory`; the pairing is checked at plan time by `validate_gateway_iam`. The **module** default is 512, which is the module's floor rather than Fargate's — 256/2048 is a legal and cheaper pair, and the seven `task_cpu` values the module accepts include 256. The root raises it because the 120 s startPeriod has to cover LiteLLM's import graph. CPU was not the OOM fix: that was `litellm_task_memory`, and raising CPU does not stop a hard memory limit from SIGKILLing the process |
+| `litellm_task_memory` | `2048` | Fargate memory in MiB, a **hard** limit: overrunning it is exit 137 with no swap or throttle. The module default is 2048 as well, corrected from 1024 after the container was OOM-killed there; the two agreeing is what stops a direct module consumer getting a task that starts and is then SIGKILLed |
+| `litellm_health_check_path` | `/health/readiness` | ALB target-group probe. `/health/liveliness` registers the task healthy with no upstream running, trading a 503 from the ALB for the proxy's own 500 |
+| `litellm_log_level` | `INFO` | Passed as `LITELLM_LOG`. **`DEBUG` does not reveal the exception** behind LiteLLM's generic `403 Bedrock guardrail request failed` — measured, and an earlier revision of this table claimed otherwise, which sent at least one investigation looking for a log line that is never emitted. What `DEBUG` does show is the request LiteLLM sent: URL, headers and JSON body, enough to see `Authorization` masked as `Be****ed` when a non-empty `api_key` has been restored to a model entry. It also logs full prompts and responses to CloudWatch, so return it to `INFO` afterwards. See "Guardrail application" in `README.d/03-architecture.md` |
+| `litellm_enable_execute_command` | `false` | ECS Exec, which grants a shell in the task as the task role. Applied when a task *starts*, so an apply alone does not reach running tasks |
+| `litellm_alb_idle_timeout` | `300` | ALB **inactivity** timer, not a request timeout. A non-streamed generation sends no bytes while vLLM works, so 60 s severs a slow response as a 504 |
+| `litellm_alb_ingress_cidr_blocks` | `[]` | CIDRs allowed to reach the proxy's internal ALB. Empty means unreachable; `0.0.0.0/0` would make this a public ALB |
+| `litellm_alb_ingress_security_group_ids` | `[]` | SG ids allowed to reach the proxy's ALB, merged with the CIDR list rather than replacing it. `operator_security_group_id` is the usual value |
+| `extra_endpoint_source_security_group_ids` | `[]` | Further SGs permitted to reach the interface endpoints, merged alongside the two `main.tf` registers directly (`sg_app` and the proxy's task SG). Duplicates are rejected at plan time |
 
 Registry variables: `dockerhub_ecr_repository_prefix` (docker-hub),
 `dockerhub_upstream_registry_url` (registry-1.docker.io),

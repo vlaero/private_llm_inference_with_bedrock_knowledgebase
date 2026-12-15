@@ -45,17 +45,37 @@
 # from that URI (local.golden_dataset_arn) rather than to the bucket.
 #
 # The audit path is produced by the LLM proxy drawn below: one sanitised
-# record per request, written with PutRecordBatch. Nothing else writes to the
-# stream. Its PutRecord calls leave through the kinesis_firehose interface
-# endpoint rather than NAT; see README.d/08-endpoints-and-inputs.md.
+# record per request, written with PutRecord -- singular, not PutRecordBatch.
+# The callback emits one object per call and appends its own trailing newline,
+# where the batch form inserts separators BETWEEN records, so switching to it
+# would change nothing about the delivered shape. (An earlier version of this
+# comment said PutRecordBatch here and PutRecord in the paragraph below, which
+# is how the error survived review.) Nothing else writes to the stream. Its
+# PutRecord calls leave through the kinesis_firehose interface endpoint rather
+# than NAT; see README.d/08-endpoints-and-inputs.md.
 #
-# The proxy reaches four separate systems in one request, which is why it has
-# its own subgraph rather than hanging off the app tier:
+# The proxy reaches up to four separate systems, which is why it has its own
+# subgraph rather than hanging off the app tier:
 #
 #   app tier on llm_port          the self-hosted model it fronts
-#   bedrock-runtime               ApplyGuardrail, on prompts and responses
-#   bedrock-agent-runtime         RetrieveAndGenerate, when it owns retrieval
+#   bedrock-runtime               ApplyGuardrail, on the prompt AND the response
+#   bedrock-agent-runtime         Retrieve, only for the local-grounded entry
 #   kinesis-firehose              the audit record
+#
+# Three corrections to an earlier version of this block, all measured:
+#
+#   - The guardrail call covers BOTH sides. Response-side filtering was once
+#     emitted only with PRE_CALL_ONLY=0 and off by default, because the
+#     post_call hook returned 403 on every benign request. That was caused by
+#     a non-empty model api_key being read as a Bedrock bearer token; it is
+#     fixed, and both hooks are now the default.
+#   - The proxy calls Retrieve, not RetrieveAndGenerate. LiteLLM's vector
+#     store registry fetches chunks, prepends them, then dispatches to vLLM,
+#     so generation stays on the GPU. The evaluate Lambda is the component
+#     that calls RetrieveAndGenerate and lets Bedrock generate.
+#   - That edge exists only for the local-grounded model entry. A request to
+#     `local` never takes it, so drawing it as an unconditional proxy edge
+#     overstated what the default path does.
 #
 # Every one of those goes through an interface endpoint, so a request does
 # not touch NAT unless one of them is explicitly disabled.
@@ -66,9 +86,10 @@
 # instead; the edge below is drawn to the knowledge base because the endpoint
 # is a transport detail, not a hop the reader needs to trace.
 #
-# Written one statement per line. Blank lines between every line are valid D2
-# but make the source hard to read and produce noisy diffs, so they are
-# avoided here.
+# Blank lines group the edges by path -- application tier, pipeline, proxy,
+# audit -- rather than separating every line. An earlier note here claimed
+# blank lines were avoided entirely, which the file below contradicts: they
+# are used to group, and grouping is what keeps a one-edge diff readable.
 
 vars: {
   d2-config: {
@@ -188,9 +209,14 @@ pipeline.eval_lambda -> results: "PutObject"
 # LLM proxy
 proxy.alb -> proxy.task: "forward :4000"
 proxy.task -> vpc.asg: "llm_port"
-proxy.task -> guardrail: "ApplyGuardrail"
-proxy.task -> kb: "RetrieveAndGenerate"
-proxy.task -> firehose: "PutRecordBatch"
+proxy.task -> guardrail: "ApplyGuardrail (prompt + response)"
+# Retrieve, not RetrieveAndGenerate, and only for the local-grounded model
+# entry: LiteLLM's vector store registry fetches chunks and prepends them,
+# then dispatches to vLLM. See "Knowledge-base retrieval" in
+# README.d/03-architecture.md. A request to `local` never takes this edge.
+proxy.task -> kb: "Retrieve (via VPCE)"
+# PutRecord, singular. One object per call, with its own trailing newline.
+proxy.task -> firehose: "PutRecord"
 proxy.task -> vpc.vpce: "ECR, secrets, logs 443"
 
 # Audit path

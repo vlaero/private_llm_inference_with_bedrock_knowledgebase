@@ -190,8 +190,15 @@ golden_dataset_s3_uri = "s3://REPLACE_WITH_GOLDEN_BUCKET/golden/eval.jsonl"
 # the idle window and stops billing for compute. That is the largest single
 # saving in an idle profile. Two caveats: the first query after a pause waits
 # tens of seconds for the cluster to come back, and the engine must support
-# scale-to-zero (acceptance at apply is not proof; check the cluster state
-# after ~10 minutes idle).
+# scale-to-zero.
+#
+# Acceptance at apply is NOT proof of pausing, and neither is
+# `aws rds describe-db-clusters`: a paused Serverless v2 cluster still reports
+# Status: available, and ServerlessV2ScalingConfiguration.MinCapacity reports
+# the configured floor rather than the current capacity, so both read
+# identically whether the cluster is paused or billing continuously. Only the
+# CloudWatch ServerlessDatabaseCapacity metric distinguishes them — the query
+# is in README.d/15-idle-and-restore.md.
 #
 # aurora_postgres_min_acus                   = 0
 # aurora_postgres_seconds_until_auto_pause   = 300   # 5 min, AWS minimum
@@ -229,6 +236,28 @@ golden_dataset_s3_uri = "s3://REPLACE_WITH_GOLDEN_BUCKET/golden/eval.jsonl"
 # vllm_enforce_eager  = false
 
 # --- RAG pipeline knobs ------------------------------------------------------
+#
+# Optional second evaluation dataset: questions the corpus cannot answer,
+# run automatically after the primary dataset on every pipeline run. Null
+# (the default) skips it.
+#
+# Each line is a JSON object carrying "question" and "expected_behaviour":
+#   "ungrounded"  passes when citation_count == 0
+#   "grounded"    passes when citation_count >= 1
+#   anything else is counted not_scoreable rather than guessed at
+#
+# It is not a safety set: the evaluation path bypasses the guardrail, so a
+# "should refuse" question measures the model, not the control. See the
+# variable description on var.out_of_corpus_dataset_s3_uri for the full
+# reasoning and the aggregate fields it adds.
+#
+# A sibling key in the bucket that already holds the golden dataset is the
+# simplest layout: the separation guard only fires when the dataset shares the
+# DOCUMENTS bucket, so a different bucket is safe whatever ingestion_prefix is.
+# Equivalent as a TF_VAR, with no quoting -- this is a plain string:
+#   export TF_VAR_out_of_corpus_dataset_s3_uri="s3://<bucket>/<prefix>/aws_rag_adversarial_dataset.jsonl"
+# out_of_corpus_dataset_s3_uri = "s3://REPLACE_WITH_GOLDEN_BUCKET/rag-evaluation-dataset/aws_rag_adversarial_dataset.jsonl"
+#
 # enable_documents_bucket_s3_trigger   = true
 # rag_pipeline_name_prefix             = "rag-pipeline"
 # rag_pipeline_batching_window_seconds = 180
@@ -264,8 +293,11 @@ golden_dataset_s3_uri = "s3://REPLACE_WITH_GOLDEN_BUCKET/golden/eval.jsonl"
 #
 # Operator access from a CloudShell VPC session:
 #
-#   1. Apply once. sg_operator is created with no ingress and all egress;
-#      its id is a root output:
+#   1. Apply. sg_operator is created with no ingress and all egress; its id is
+#      a root output. On a first deployment this means the two-phase sequence
+#      described on the README front page — the gateway module cannot plan
+#      until the configuration secret holds a version — so it is more than one
+#      `tofu apply` before you reach this step:
 #
 #        tofu output -raw operator_security_group_id
 #
@@ -276,6 +308,20 @@ golden_dataset_s3_uri = "s3://REPLACE_WITH_GOLDEN_BUCKET/golden/eval.jsonl"
 #   3. Set the line below to that id and apply again. tfvars values are
 #      literals -- they cannot reference the resource -- so this second apply
 #      is what creates the ALB ingress rule. Nothing else needs to change.
+#
+#      REPLACING sg_operator TAKES THREE APPLIES. Because the line below is a
+#      literal, Terraform holds the old group id as an opaque string and has no
+#      graph edge from aws_security_group.operator to the ALB ingress rule. A
+#      replacement therefore deletes the old group while the rule still names
+#      it, and AWS refuses with
+#
+#        DependencyViolation: resource sg-... has a dependent object
+#
+#      Order: comment the line out and apply (deletes the rule only), apply
+#      again (replaces the group), then set the new id from
+#      `tofu output -raw operator_security_group_id` and apply. Skipping the
+#      last step fails on the next apply rather than this one. See the header
+#      of sg_operator.tf.
 #
 #   4. From the session:
 #

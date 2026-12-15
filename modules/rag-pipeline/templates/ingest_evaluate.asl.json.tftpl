@@ -36,10 +36,11 @@
       ],
       "Catch": [
         {
-          "Comment": "No ResultPath: the error object is deliberately discarded. This is an expected, handled condition rather than a failure, and carrying $.error forward would leave a stale error object in the output of an otherwise successful execution. The conflict is still visible in the execution history as the TaskStateExited event for this state.",
+          "Comment": "ResultPath null, NOT omitted. Omitting ResultPath does not discard the error: the default is $, so the error object REPLACES the state input. That is what stripped $.restart on the first conflict, and every state on the adoption path then built on the error object instead -- which is why executions died with States.Runtime in IncrementRestartCount, 'The JsonPath argument for the field $.restart.count could not be found', while others in the same batch completed. Measured on one upload: two of five executions failed this way, and the state input recorded in the cause was exactly {Error, Cause, adopt, running} with no restart, trigger or object_keys. The counter was never wrong; it was absent. null discards the error and leaves the input intact, so $.restart survives the whole cycle and CheckRestartBudget can terminate. The conflict is still visible in the execution history as this state's TaskStateExited event.",
           "ErrorEquals": [
             "BedrockAgent.ConflictException"
           ],
+          "ResultPath": null,
           "Next": "InitAdoptCount"
         },
         {
@@ -142,7 +143,7 @@
 
     "IncrementRestartCount": {
       "Type": "Pass",
-      "Comment": "One full adoption cycle has produced no lock holder, so this counts an attempted restart and hands off to the budget check. Writing $.restart here rather than at the start attempt keeps the counter meaning 'restarts actually attempted': IncrementRestartCount runs immediately before CheckRestartBudget, and CheckRestartBudget is the only route back to StartIngestionJob, so the count and the number of extra start attempts can never disagree.",
+      "Comment": "One full adoption cycle has produced no lock holder, so this counts an attempted restart and hands off to the budget check. Writing $.restart here rather than at the start attempt keeps the counter meaning 'restarts actually attempted': IncrementRestartCount runs immediately before CheckRestartBudget, and CheckRestartBudget is the only route back to StartIngestionJob, so the count and the number of extra start attempts can never disagree. It also READS that counter, so the field has to survive the entire adoption cycle: it is written once by InitRestartCount and protected from StartIngestionJob's ConflictException catch by that catch's ResultPath null. Before that fix the catch replaced the state input, this state raised States.Runtime on a missing $.restart.count, and the restart path never ran -- so CheckRestartBudget could not terminate anything and the three-cycle bound was decorative.",
       "Parameters": {
         "count.$": "States.MathAdd($.restart.count, 1)"
       },
@@ -289,6 +290,68 @@
       "Retry": [
         {
           "Comment": "Transient Lambda control-plane errors (throttling, cold start) should not fail the pipeline for every question in the golden dataset.",
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "EvaluationFailed"
+        }
+      ],
+      "Next": "InitOutOfCorpusCheck"
+    },
+
+    "InitOutOfCorpusCheck": {
+      "Type": "Pass",
+      "Comment": "Seeds $.out_of_corpus from a static Result written at plan time by templatefile, so the Choice below can gate the second evaluation without any runtime knowledge of whether a second dataset exists. A Choice cannot inspect a literal that is not on the input, so the flag has to exist somewhere in the state data first -- hence a Pass rather than a direct Choice term. On a deployment with no out-of-corpus dataset this Pass and the Choice below are the entire additional cost, and both are single-digit milliseconds. Reached only from RunEvaluation, which always runs.",
+      "Result": {
+        "enabled": ${out_of_corpus_enabled}
+      },
+      "ResultPath": "$.out_of_corpus",
+      "Next": "CheckOutOfCorpusConfigured"
+    },
+
+    "CheckOutOfCorpusConfigured": {
+      "Type": "Choice",
+      "Comment": "One rule, one flag. BooleanEquals rather than StringEquals on a stringified flag, because ${out_of_corpus_enabled} renders a JSON boolean literal -- 'true' or 'false' without quotes -- and comparing that to a string would silently never match, routing every deployment (including ones that set the variable) to the Default. The Default goes straight to PipelineSucceeded, so a deployment that does not opt in keeps its previous execution shape and gain no additional Lambda invocation.",
+      "Choices": [
+        {
+          "Variable": "$.out_of_corpus.enabled",
+          "BooleanEquals": true,
+          "Next": "RunOutOfCorpusEvaluation"
+        }
+      ],
+      "Default": "PipelineSucceeded"
+    },
+
+    "RunOutOfCorpusEvaluation": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Comment": "Second invocation of the SAME evaluate Lambda, with golden_dataset_uri overridden to the out-of-corpus file. The handler scores the two datasets differently: it reads expected_behaviour from each item, and only reports behaviour_breakdown and dataset_kind: out_of_corpus when the field is present. One function therefore serves both without a mode flag in the payload -- the dataset describes itself. Failure here fails the execution rather than being swallowed: if the report is not written, nothing else records that the second dataset was not measured, and ingest-evaluate-failed is the only signal that would fire. A colliding pair of executions on the adoption path therefore produces up to four reports per job (two per dataset), which is the same accepted outcome RunEvaluation already documents for the primary one.",
+      "Parameters": {
+        "FunctionName": ${evaluation_lambda_arn},
+        "Payload": {
+          "knowledge_base_id": ${knowledge_base_id},
+          "data_source_id": ${data_source_id},
+          "golden_dataset_uri": ${out_of_corpus_dataset_uri},
+          "results_prefix": ${results_prefix},
+          "ingestion_job_id.$": "$.job.job_id"
+        }
+      },
+      "ResultPath": "$.out_of_corpus_evaluation",
+      "Retry": [
+        {
+          "Comment": "Transient Lambda control-plane errors. Same shape as RunEvaluation's retry; a genuine IAM or configuration error should fail loudly rather than burn the budget.",
           "ErrorEquals": [
             "Lambda.ServiceException",
             "Lambda.AWSLambdaException",

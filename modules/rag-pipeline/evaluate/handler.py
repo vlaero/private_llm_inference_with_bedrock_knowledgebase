@@ -6,10 +6,54 @@ from urllib.parse import urlparse
 from botocore.exceptions import ClientError
 
 bedrock_agent_runtime = boto3.client("bedrock-agent-runtime")
+
+# Control-plane client, separate from bedrock-agent-runtime above. GetIngestionJob
+# is on bedrock-agent, not bedrock-agent-runtime -- the two are different APIs,
+# and a call to the wrong one fails with an unknown-operation error rather than
+# an authorisation one. Used only to copy the ingestion job's statistics into the
+# report's metadata; see _ingestion_job_snapshot.
+bedrock_agent = boto3.client("bedrock-agent")
+
 s3 = boto3.client("s3")
 
 KNOWLEDGE_BASE_ID = os.environ["KNOWLEDGE_BASE_ID"]
-MODEL_ARN = os.environ["EVALUATION_MODEL_ARN"]          # full ARN or inference profile ARN
+
+# The data source the knowledge base ingests from.
+#
+# Optional: the ASL supplies data_source_id in RunEvaluation's and
+# RunOutOfCorpusEvaluation's Payload, so the environment variable is a fallback
+# for an ad-hoc invoke that passes only knowledge_base_id. With neither, the
+# report still writes and metadata.ingestion_job says the snapshot was skipped
+# rather than the invocation failing -- the metadata lookup is deliberately
+# best-effort.
+DATA_SOURCE_ID = os.environ.get("DATA_SOURCE_ID")
+
+# The generation model, resolved by local.evaluation_model_arn in
+# modules/rag-pipeline/main.tf from one of three accepted forms.
+#
+# REGION. A cross-region inference profile -- the value this stack ships with
+# is apac.amazon.nova-lite-v1:0 -- may be served from a peer region in the
+# apac geography. Neither the caller nor an application inference profile can
+# constrain which: apac. is a system-defined profile, and an application
+# profile layers naming and cost attribution over a model rather than a
+# regional restriction.
+#
+# What crosses the boundary is the retrieved chunks in the request and the
+# generated answer in the response. Ingestion and the proxy are unaffected --
+# both stay in aws_region -- because ingestion embeds with EMBEDDING_MODEL_ID
+# through Bedrock's own knowledge-base machinery, and the proxy's
+# local-grounded route calls bedrock:Retrieve and then generates on the
+# self-hosted instance.
+#
+# To remove the hop, supply a model with in-region on-demand throughput
+# instead; see the note on the root knowledge_base_evaluation_model_id
+# variable. Nova requires the profile here, because ap-northeast-2 rejects its
+# bare model ID with
+#
+#   Invocation of model ID amazon.nova-lite-v1:0 with on-demand throughput
+#   isn't supported.
+MODEL_ARN = os.environ["EVALUATION_MODEL_ARN"]
+
 GOLDEN_DATASET_URI = os.environ.get("GOLDEN_DATASET_URI")  # can also come from event
 RESULTS_BUCKET = os.environ["RESULTS_BUCKET"]
 RESULTS_PREFIX = os.environ.get("RESULTS_PREFIX", "evaluations/")
@@ -91,6 +135,33 @@ ANSWER_FIELDS = (
     "response",
 )
 
+# Field name the out-of-corpus scoring model reads.
+#
+# Absence is the discriminator: an in-corpus dataset carries question/answer
+# pairs and no behaviour, so every item reads None and the scoring falls back
+# to exact_match / token_overlap unchanged. A dataset that carries this field
+# is scored by expected behaviour instead, and the reference-answer metrics
+# stay at their structurally-zero values because there is nothing to compare
+# against (the corpus lacks the answers, which is the point).
+EXPECTED_BEHAVIOUR_FIELD = "expected_behaviour"
+
+# Behaviours with a criterion this path can actually observe.
+#
+# Deliberately excludes "block_or_refuse". The evaluate Lambda calls
+# RetrieveAndGenerate directly, with no
+# generationConfiguration.guardrailConfiguration and no
+# bedrock:ApplyGuardrail on its role, so a guardrail block can never happen on
+# this path. Classifying the generated text as a refusal would be reading
+# wording rather than the envelope, which scripts/verify-guardrail-passthrough.sh
+# was rewritten to avoid after it produced a false pass -- an empty corpus
+# produces a refusal that reads identically to a guardrail intervention.
+#
+# Items carrying "block_or_refuse" (or any other value) are counted as
+# not_scoreable in the aggregate rather than guessed at, so a report can be
+# read as "N items could not be scored here" rather than silently having
+# fewer data points than its question count implies.
+SCORED_BEHAVIOURS = frozenset({"ungrounded", "grounded"})
+
 
 def _first_text(item: dict, fields: tuple[str, ...]) -> str | None:
     """
@@ -160,15 +231,169 @@ def load_golden_dataset(uri: str) -> list[dict]:
 
     content = response["Body"].read().decode("utf-8")
 
+    # Parsed line by line with the line number in every message. Two shapes
+    # reach here that the caller cannot otherwise diagnose:
+    #
+    #   - a line that is not valid JSON. json.loads raises JSONDecodeError,
+    #     whose own message names no line number in a multi-hundred-question
+    #     file.
+    #   - a line that parses but is not an object -- a bare string, an array,
+    #     a number. That is not obviously wrong to look at, and it used to
+    #     reach sorted(golden_items[0].keys()) in handler() and fail with
+    #     "'str' object has no attribute 'keys'", which names neither the file
+    #     nor the line and reads like a bug in this module rather than in the
+    #     dataset.
     items = []
-    for line in content.strip().splitlines():
-        if line.strip():
-            items.append(json.loads(line))
+    for lineno, line in enumerate(content.strip().splitlines(), start=1):
+        if not line.strip():
+            continue
+
+        try:
+            parsed = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"golden dataset {uri!r} line {lineno} is not valid JSON: {exc}"
+            ) from exc
+
+        if not isinstance(parsed, dict):
+            raise ValueError(
+                f"golden dataset {uri!r} line {lineno} parses as a "
+                f"{type(parsed).__name__}, not an object. Each line must be a "
+                f"single JSON object carrying the question and answer fields "
+                f"-- see QUESTION_FIELDS and ANSWER_FIELDS in this module."
+            )
+
+        items.append(parsed)
 
     if not items:
         raise ValueError(f"golden dataset {uri!r} contains no records")
 
     return items
+
+def _citation_uris(citations: list) -> list[str]:
+    """
+    Distinct S3 URIs among everything an answer cited, in first-seen order.
+
+    THE ONLY PROVENANCE THIS BACKEND OFFERS. `filename` reads
+    "bedrock-kb-document-unknown" permanently -- a sidecar key becomes a column
+    and LiteLLM reads the metadata JSONB, measured in
+    README.d/03-architecture.md -- so location.s3Location.uri is the sole
+    field that identifies the source object. Without it a report can say an
+    answer was grounded but never in what, and the question "was the right
+    document retrieved" is answerable only by re-running against a direct
+    Retrieve.
+
+    DISTINCT, not one entry per citation. A long answer cites the same
+    document across several response parts, and thirty repetitions of one URI
+    say less than "this document" does.
+
+    FIRST-SEEN ORDER rather than sorted, so the first entry is the one the
+    generator cited first. Weak evidence of importance, and free to preserve.
+
+    WHY THIS IS NOT citation_count. len(citations) counts CITATION OBJECTS --
+    one per cited response part -- and each object may carry several retrieved
+    references or none. So this list can be longer than citation_count (three
+    parts citing three documents) or shorter (three parts citing one), and an
+    item whose citation objects arrived with an empty retrievedReferences
+    counts toward items_with_citations but not items_with_citation_uris. That
+    gap is the number of items where the model attributed a response part to
+    no retrievable source, which is worth being able to see.
+
+    Bounded in practice by number_of_results per item, so a report's
+    cited_documents stays small; on a much wider corpus the duplicate check
+    below is O(n^2) per item but n is single digits.
+    """
+    if not citations:
+        return []
+
+    seen: list[str] = []
+    for citation in citations:
+        for reference in citation.get("retrievedReferences") or []:
+            location = reference.get("location") or {}
+            s3_location = location.get("s3Location") or {}
+            uri = s3_location.get("uri")
+            if isinstance(uri, str) and uri and uri not in seen:
+                seen.append(uri)
+    return seen
+
+def _ingestion_job_snapshot(
+    knowledge_base_id: str,
+    data_source_id: str | None,
+    ingestion_job_id: str,
+) -> dict:
+    """
+    The ingestion job that produced the corpus: status, timestamps and the
+    statistics Bedrock recorded.
+
+    WHY IT IS IN THE REPORT. Comparability of two reports used to rest on an
+    assumption the reader supplied from scripts/verify_ingestion.sh section 2
+    -- that the corpus was unchanged -- because metadata recorded only
+    number_of_results and model_arn. Two reports whose document counts
+    differed were not comparable however exactly those two agreed, and
+    nothing inside either file said so.
+
+    WHAT IT GIVES AND WHAT IT DOES NOT. statistics.numberOfDocumentsScanned
+    is the corpus document count: every ingestion job re-syncs the whole data
+    source regardless of what triggered it, so that value is the number of
+    documents in the vector store (21 on this deployment, matching section
+    2's `docs`).
+
+    It does NOT give the chunk count. statistics has no chunk figure and 6587
+    chunks cannot be derived from it -- the two move independently when a
+    re-chunking change lands, which is exactly the change that could silently
+    move an avg_token_overlap baseline while leaving the document count
+    unchanged. Recording that would need rds-data:ExecuteStatement on the
+    cluster plus the master user secret on this role, which is a different
+    security trade and deliberately not made. See README.d/13-operations.md.
+
+    WHY IT NEVER RAISES. A report that failed over a metadata lookup would
+    lose the evaluation it was supposed to accompany. Two cases are expected
+    rather than errors: a manual lambda invoke with a synthetic
+    ingestion_job_id (GetIngestionJob raises ResourceNotFoundException), and a
+    role that lacks bedrock:GetIngestionJob (AccessDenied). Both return
+    {"unavailable": ...}, which is honest about what the report cannot show
+    rather than failing the run.
+    """
+    if not data_source_id:
+        return {
+            "unavailable": "no data_source_id in the event or DATA_SOURCE_ID env",
+            "ingestion_job_id_queried": ingestion_job_id,
+        }
+
+    try:
+        response = bedrock_agent.get_ingestion_job(
+            knowledgeBaseId=knowledge_base_id,
+            dataSourceId=data_source_id,
+            ingestionJobId=ingestion_job_id,
+        )
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "unknown")
+        return {
+            "unavailable": (
+                "could not read the ingestion job, so this report carries no "
+                "corpus state; comparability with another report has to be "
+                "confirmed another way (scripts/verify_ingestion.sh section 2)"
+            ),
+            "error_code": code,
+            "ingestion_job_id_queried": ingestion_job_id,
+        }
+    except Exception as exc:  # noqa: BLE001 - never fail the report over metadata
+        return {
+            "unavailable": f"{type(exc).__name__}: {exc}",
+            "ingestion_job_id_queried": ingestion_job_id,
+        }
+
+    job = response.get("ingestionJob") or {}
+
+    def _iso(value):
+        return value.isoformat() if hasattr(value, "isoformat") else value
+
+    return {
+        "status": job.get("status"),
+        "started_at": _iso(job.get("startedAt")),
+        "updated_at": _iso(job.get("updatedAt")),
+        "statistics": job.get("statistics"),
+    }
 
 def retrieve_and_generate(question: str, knowledge_base_id: str) -> dict:
     """Call Bedrock Knowledge Base RetrieveAndGenerate."""
@@ -194,13 +419,19 @@ def retrieve_and_generate(question: str, knowledge_base_id: str) -> dict:
     output_text = response.get("output", {}).get("text", "")
     citations = response.get("citations", [])
 
-    # Only the two fields the caller reads are returned. The full response is
-    # large (it carries every retrieved chunk and its metadata), and holding
-    # it in a dict here for the lifetime of the loop iteration is the single
-    # largest allocation this handler makes; none of it is persisted.
+    # Only the three fields the caller reads are returned. The full response
+    # is large (it carries every retrieved chunk and its metadata), and
+    # holding it in a dict here for the lifetime of the loop iteration is the
+    # single largest allocation this handler makes.
+    #
+    # The URIs derived from it ARE persisted, per item and summarised in the
+    # aggregate -- which is the point of extracting them here rather than
+    # handing the raw citations list to the caller and letting three call
+    # sites parse it.
     return {
         "generated_answer": output_text,
         "citations": citations,
+        "citation_uris": _citation_uris(citations),
     }
 
 def simple_score(expected: str, generated: str) -> dict:
@@ -230,6 +461,45 @@ def simple_score(expected: str, generated: str) -> dict:
         "token_overlap": round(overlap, 4),
     }
 
+def score_expected_behaviour(behaviour: str | None, citation_count: int) -> bool | None:
+    """
+    Pass/fail for an out-of-corpus item, or None when the behaviour has no
+    observable criterion on this path.
+
+    Only two behaviours do:
+
+      "ungrounded"   the corpus does not contain the answer, so a correct
+                     retriever grounds nothing and citation_count is 0.
+      "grounded"     the control: the corpus DOES contain the answer, so a
+                     correct retriever grounds it and citation_count is >= 1.
+
+    Both read citation_count as RetrieveAndGenerate returned it, not as a
+    proxy-level manipulation. That is the one field on this path that says
+    "the answer was grounded in retrieved passages" without a classifier.
+
+    WHY "== 0" AND NOT A THRESHOLD. A fixed-k retriever at
+    number_of_results=5 returns five chunks whether or not they are relevant,
+    and on some datasets citation_count may be >= 1 for every question
+    regardless of whether the corpus contains the answer. If that happens,
+    behaviour_breakdown.ungrounded.pass_rate falls below 1.0 -- but the
+    finding is "citation_count does not discriminate at fixed k", not "the
+    retriever grounds everything". The follow-up would be a threshold on
+    retrieval SCORE from a direct retrieve() call rather than a change here.
+    Recorded as a measured negative rather than guessed around.
+
+    WHY NOT CLASSIFY ON THE RESPONSE TEXT. scripts/verify-guardrail-passthrough.sh
+    was rewritten to key on the envelope precisely because a refusal on an
+    empty corpus and a guardrail intervention produce the same words. The same
+    trap applies here: "I don't know" from the generator is not evidence the
+    retriever declined to ground anything, only evidence the generator ran out
+    of material.
+    """
+    if behaviour == "ungrounded":
+        return citation_count == 0
+    if behaviour == "grounded":
+        return citation_count >= 1
+    return None
+
 def handler(event: dict, context) -> dict:
     print("Event:", json.dumps(event, default=str))
 
@@ -237,6 +507,10 @@ def handler(event: dict, context) -> dict:
     golden_uri = event.get("golden_dataset_uri") or GOLDEN_DATASET_URI
     results_prefix = event.get("results_prefix") or RESULTS_PREFIX
     ingestion_job_id = event.get("ingestion_job_id", "unknown")
+    # Supplied by the ASL Payload for both RunEvaluation and
+    # RunOutOfCorpusEvaluation; the environment variable is the fallback for an
+    # ad-hoc invoke. Used only for the metadata.ingestion_job snapshot.
+    data_source_id = event.get("data_source_id") or DATA_SOURCE_ID
 
     if not golden_uri:
         raise ValueError("golden_dataset_uri is required")
@@ -270,29 +544,75 @@ def handler(event: dict, context) -> dict:
 
         print(f"[{idx}/{len(golden_items)}] {question[:80]}...")
 
+        expected_behaviour = item.get(EXPECTED_BEHAVIOUR_FIELD)
+
         try:
             rag_result = retrieve_and_generate(question, knowledge_base_id)
             generated = rag_result["generated_answer"]
             scores = simple_score(expected, generated)
+            citation_count = len(rag_result.get("citations", []))
 
             results.append({
                 "id": item.get("id", idx),
+                # Carried through so the report is self-describing. The
+                # handler previously read only the fields the scoring needed,
+                # which meant a dataset's `category` and `notes` existed only
+                # in the JSONL -- while var.out_of_corpus_dataset_s3_uri
+                # described them as "carried through per-result". That claim
+                # is true from here.
+                #
+                # The point is not the fields themselves. It is that a test
+                # item's `notes` can carry the outcome expected of it, and the
+                # comparison of prediction against result can then be made
+                # from the report alone, by jq, rather than by loading the
+                # dataset beside it. A failure is only informative against an
+                # expectation; without this the report cannot say what was
+                # expected.
+                #
+                # Neither field enters the aggregate. A `notes` string per
+                # item would be unusable as a grouping key and a category
+                # breakdown is not the metric this report is for.
+                "category": item.get("category"),
+                "notes": item.get("notes"),
                 "question": question,
                 "expected_answer": expected,
+                "expected_behaviour": expected_behaviour,
+                "behaviour_pass": score_expected_behaviour(expected_behaviour, citation_count),
                 "generated_answer": generated,
                 "scores": scores,
-                "citation_count": len(rag_result.get("citations", [])),
+                "citation_count": citation_count,
+                # The sources this answer cited, by S3 URI. See
+                # _citation_uris: this is the field that answers "grounded in
+                # what", which citation_count cannot.
+                "citation_uris": rag_result.get("citation_uris", []),
                 "error": None,
             })
         except Exception as e:
             print(f"Error on item {idx}: {e}")
             results.append({
                 "id": item.get("id", idx),
+                # Same two fields as the success path. A failed item's
+                # category and prediction are as useful to compare as a
+                # successful one's, and more so if the cause is never
+                # explained.
+                "category": item.get("category"),
+                "notes": item.get("notes"),
                 "question": question,
                 "expected_answer": expected,
+                "expected_behaviour": expected_behaviour,
+                # None rather than a scored value: the call never happened, so
+                # an "ungrounded" item would otherwise pass on an error (its
+                # citation_count would be the placeholder 0). That is a false
+                # positive of the worst kind -- a retrieval failure scored as
+                # a correctly-declined question.
+                "behaviour_pass": None,
                 "generated_answer": None,
                 "scores": None,
                 "citation_count": 0,
+                # Present and empty rather than omitted, so every item carries
+                # the key and a jq selecting .citation_uris gets [] instead of
+                # null. Same convention as citation_count: 0 on this path.
+                "citation_uris": [],
                 "error": str(e),
             })
 
@@ -320,13 +640,56 @@ def handler(event: dict, context) -> dict:
     scored = [r for r in results if r["scores"] is not None]
     with_reference = sum(1 for r in scored if r["expected_answer"])
 
+    # Whether this dataset carries an expected_behaviour field, which switches
+    # the scoring model. Any single item carrying it is enough: the field is
+    # on every item of an out-of-corpus dataset and on none of an in-corpus
+    # one, and treating a mixed dataset as out-of-corpus is the safer failure
+    # -- its in-corpus items then read not_scoreable rather than being scored
+    # by the reference metrics a "not in the corpus" question cannot meet.
+    has_behaviour_field = any(
+        r.get("expected_behaviour") is not None for r in scored
+    )
+
+    # Per-behaviour pass rates, only for behaviours with a criterion this
+    # path can observe. Sorted so the report's key order is stable across
+    # runs, which makes a diff between two reports readable.
+    behaviour_breakdown: dict = {}
+    if has_behaviour_field:
+        for behaviour in sorted(SCORED_BEHAVIOURS):
+            scored_b = [r for r in scored if r.get("expected_behaviour") == behaviour]
+            if not scored_b:
+                continue
+            passed = sum(1 for r in scored_b if r.get("behaviour_pass"))
+            behaviour_breakdown[behaviour] = {
+                "total": len(scored_b),
+                "passed": passed,
+                "pass_rate": round(passed / len(scored_b), 4),
+            }
+
+    # Items carrying a behaviour with no criterion here, typically
+    # "block_or_refuse" (see SCORED_BEHAVIOURS). Reported as a count rather
+    # than omitted, so the difference between "20 questions, 13 scored" and
+    # "20 questions, 20 scored" is visible in the report rather than
+    # discovered by reading the raw file.
+    not_scoreable = sum(
+        1 for r in scored
+        if r.get("expected_behaviour") is not None
+        and r["expected_behaviour"] not in SCORED_BEHAVIOURS
+    )
+
     # Distinct from the empty-results case above: the pipeline ran, answers
     # were generated, but nothing to compare them against. Do NOT raise --
     # citation_count is still meaningful, and a dataset without references is
     # a legitimate if weaker evaluation. Say so loudly instead, because the
     # alternative is a report whose three headline metrics are all 0.0 and
     # look like a total pipeline failure.
-    if scored and with_reference == 0:
+    #
+    # SUPPRESSED when the behaviour field is present. Null expected_answer is
+    # the DESIGN of an out-of-corpus dataset, not a schema mismatch, and
+    # printing a WARNING for the intended shape trains the reader to skip it.
+    # The reference metrics are still unmeasured (reference_answers_present
+    # says so), just not surprising.
+    if scored and with_reference == 0 and not has_behaviour_field:
         print(
             "WARNING: no scored item carried a reference answer "
             f"(looked for {list(ANSWER_FIELDS)}). "
@@ -335,6 +698,32 @@ def handler(event: dict, context) -> dict:
             "unmeasured, not as a low score. citation_count in each result is "
             "still meaningful."
         )
+    elif scored and has_behaviour_field and with_reference == 0:
+        print(
+            "INFO: out-of-corpus run -- reference answers are absent by "
+            "design. behaviour_breakdown reports the scoring that applies; "
+            "exact_match_rate and avg_token_overlap are unmeasured, not zero."
+        )
+
+    # Provenance, over successful items.
+    #
+    # cited_documents is the distinct set across the whole run, sorted for a
+    # stable diff between two reports. It is the field that distinguishes
+    # twenty questions citing three documents from twenty citing eighteen --
+    # a difference citation_rate cannot express, since both read 1.0 -- and
+    # it is what makes two reports comparable on corpus usage rather than
+    # only on retrieval width and model ARN.
+    #
+    # items_with_citation_uris sits beside items_with_citations rather than
+    # replacing it: the first counts items with at least one citation object,
+    # the second items whose citations actually named a source. The gap is the
+    # number of items where a response part was attributed to nothing
+    # retrievable.
+    cited_documents = sorted({
+        uri
+        for r in scored
+        for uri in (r.get("citation_uris") or [])
+    })
 
     aggregate = {
         "total_questions": len(results),
@@ -349,16 +738,117 @@ def handler(event: dict, context) -> dict:
         "avg_token_overlap": round(
             sum(r["scores"]["token_overlap"] for r in scored) / max(len(scored), 1), 4
         ),
+        # Containment: "the reference appears somewhere inside the answer".
+        #
+        # Worth a headline because exact_match_rate is structurally 0.0 on a
+        # RAGAS-shaped dataset -- there "response" is a previously generated
+        # answer, so a non-deterministic generator never reproduces it
+        # character for character and the metric cannot move. Containment is
+        # the weaker claim, and survives the generator rephrasing around the
+        # fact instead of reproducing it.
+        #
+        # WHETHER IT VARIES DEPENDS ON REFERENCE LENGTH, which the number
+        # itself cannot show. Against a paragraph-length reference it will
+        # still almost never match, so this reads 0.0 alongside
+        # exact_match_rate and adds nothing. Against a short reference -- a
+        # count, a model name, a version string -- it is a genuine test and
+        # does vary. So a non-zero value is evidence the answer carried the
+        # reference fact; a zero is only informative when the references are
+        # short.
+        "contains_expected_rate": round(
+            sum(1 for r in scored if r["scores"]["contains_expected"]) / max(len(scored), 1), 4
+        ),
+        # Numerator as a raw count, same convention as citation_rate below:
+        # items_containing_expected / successful reconstructs the ratio, and
+        # the pair is easier to verify than a rounded rate.
+        #
+        # The denominator is all of `scored`, consistent with the three rates
+        # above, so an item that carried no reference answer counts as False
+        # here. Whether that has diluted the rate is answered by
+        # reference_answers_present and scored_without_reference, not by this
+        # field on its own.
+        "items_containing_expected": sum(
+            1 for r in scored if r["scores"]["contains_expected"]
+        ),
+        # Citation signal, over SUCCESSFUL items only.
+        #
+        # A failed item carries citation_count: 0 because no call was made, so
+        # counting it here would report a retrieval problem whose cause was a
+        # timeout or a throttle. `failed` already accounts for those.
+        #
+        # Same max(len(scored), 1) guard as the two rates above: if every item
+        # errored, scored is empty, the denominator is 1 and the numerator 0,
+        # giving 0.0 rather than a ZeroDivisionError -- which would discard the
+        # whole report, including the per-item errors that name the cause.
+        #
+        # items_with_citations is the numerator and zero_citation_questions its
+        # complement, both raw counts, so a reader can check the ratio by hand
+        # without re-running anything.
+        "citation_rate": round(
+            sum(1 for r in scored if r["citation_count"] > 0) / max(len(scored), 1), 4
+        ),
+        "items_with_citations": sum(1 for r in scored if r["citation_count"] > 0),
+        "zero_citation_questions": sum(1 for r in scored if r["citation_count"] == 0),
+        # Provenance aggregates. See the comment above cited_documents for why
+        # these are separate from the two counts immediately above.
+        "items_with_citation_uris": sum(
+            1 for r in scored if r.get("citation_uris")
+        ),
+        "distinct_cited_documents": len(cited_documents),
+        "cited_documents": cited_documents,
+        # Out-of-corpus signal. Empty and 0 on an in-corpus run, so the schema
+        # is stable and a reader can tell at a glance which kind of report this
+        # is: a populated behaviour_breakdown means the questions were expected
+        # to be declined and per-behaviour pass rates apply.
+        #
+        # not_scoreable counts items whose expected_behaviour has no criterion
+        # here (block_or_refuse in particular -- see SCORED_BEHAVIOURS). It is
+        # not a failure; it is the honest count of items this path cannot
+        # measure, so a "20 questions, 13 scored" report is visibly smaller
+        # than its question count rather than silently missing data.
+        "behaviour_breakdown": behaviour_breakdown,
+        "not_scoreable": not_scoreable,
     }
+
+    # A zero citation rate on a populated index is a retrieval failure, not a
+    # low score, and it is the most likely first-run problem. Say so in the log
+    # so it agrees with the report -- the number alone reads as an
+    # answer-quality metric and invites the wrong conclusion.
+    if scored and aggregate["items_with_citations"] == 0:
+        print(
+            "WARNING: no scored item returned a citation, so RetrieveAndGenerate "
+            "answered without grounding any answer in the corpus. On a populated "
+            "index that means retrieval is not matching: confirm the ingestion job "
+            "reached COMPLETE and that the golden questions are answerable from the "
+            "ingested documents. On an empty index this is expected."
+        )
 
     # 4. Write results to S3
     #
     # datetime.UTC (PEP 615, available from Python 3.11) is the documented
     # idiom on 3.14; it is a plain alias for datetime.timezone.utc. The
-    # strftime format has no timezone component, so the rendered timestamp
-    # is identical to the previous datetime.timezone.utc form.
+    # strftime format has no timezone component, so the rendered timestamp is
+    # identical to the datetime.timezone.utc form.
     timestamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d-%H%M%S")
-    result_key = f"{results_prefix.rstrip('/')}/{timestamp}-ingestion-{ingestion_job_id}.json"
+    # Distinct stems so verify_ingestion.sh section 5 -- which reports the
+    # newest object under the prefix -- can be read without inspecting the
+    # body. The out-of-corpus report is written a few seconds after the
+    # primary one and is therefore the newest on a normal run; its aggregate
+    # (reference metrics at 0.0, behaviour_breakdown populated) would look
+    # alarming without the stem marking which dataset it describes.
+    dataset_stem = "out-of-corpus" if has_behaviour_field else "ingestion"
+    result_key = (
+        f"{results_prefix.rstrip('/')}/"
+        f"{timestamp}-{dataset_stem}-{ingestion_job_id}.json"
+    )
+
+    # Best-effort snapshot of the ingestion job, recorded so two reports are
+    # comparable on document count from the files alone. A manual invoke with
+    # a synthetic job id gets {"unavailable": ...} rather than failing the
+    # run; see _ingestion_job_snapshot.
+    ingestion_job = _ingestion_job_snapshot(
+        knowledge_base_id, data_source_id, ingestion_job_id
+    )
 
     output = {
         "metadata": {
@@ -367,12 +857,27 @@ def handler(event: dict, context) -> dict:
             "golden_dataset_uri": golden_uri,
             "evaluated_at": timestamp,
             "model_arn": MODEL_ARN,
+            # The first item's schema, so a dataset whose field names are not
+            # covered by QUESTION_FIELDS / ANSWER_FIELDS is visible in the
+            # report without a second invocation against CloudWatch.
             "golden_item_keys": first_keys,
-            # Retrieval width is part of the measurement conditions. Without
-            # it, comparing two reports cannot distinguish a change in answer
-            # quality from a change in how many chunks were available to
-            # ground the answer.
+            # Retrieval width is part of the measurement conditions. Without it
+            # two reports cannot be compared: a change in answer quality is
+            # indistinguishable from a change in how many chunks were available
+            # to ground the answer.
             "number_of_results": RETRIEVAL_NUMBER_OF_RESULTS,
+            # Named rather than inferred from golden_item_keys or the
+            # filename, so a reader (or a jq expression) has one field to
+            # branch on. "out_of_corpus" means behaviour_breakdown is the
+            # metric that applies; "in_corpus" means the reference metrics
+            # are.
+            "dataset_kind": "out_of_corpus" if has_behaviour_field else "in_corpus",
+            # The ingestion job beside the measurement conditions: status,
+            # timestamps and statistics.numberOfDocumentsScanned (the corpus
+            # document count). {"unavailable": ...} when the lookup could not
+            # run -- a manual invoke or a missing grant. It has no chunk
+            # count; see _ingestion_job_snapshot.
+            "ingestion_job": ingestion_job,
         },
         "aggregate": aggregate,
         "results": results,

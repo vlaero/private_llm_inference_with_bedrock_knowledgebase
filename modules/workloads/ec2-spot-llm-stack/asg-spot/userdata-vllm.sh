@@ -93,11 +93,11 @@ if [ -f /etc/os-release ]; then
     echo "Amazon Linux detected"
     # Optimization: Accelerate network mirror downloads
     echo "max_parallel_downloads=10" >> /etc/dnf/dnf.conf
-    
+
     dnf update -y --exclude=nvidia-*,cuda-*
-    dnf install -y jq curl-minimal docker 
+    dnf install -y jq curl-minimal docker
     systemctl enable --now docker
-    
+
     echo "Checking for NVIDIA GPU hw..."
     if lspci | grep -i nvidia > /dev/null; then
       echo "NVIDIA GPU hw detected."
@@ -141,7 +141,7 @@ if [ -f /etc/os-release ]; then
       else
         nvidia-smi -pm 1 || echo "Could not set persistence mode."
       fi
- 
+
       nvidia-smi || echo "Warning: nvidia-smi failed to run."
     fi
   elif [[ "$ID" == "ubuntu" || "$ID" == "debian" ]]; then
@@ -335,16 +335,48 @@ fi
 
 echo "CPU capability level: $${CPU_CAPABILITY} | GPU: $${HAS_GPU} ($${GPU_MEMORY_GB}GB)"
 
-# # Check for minimal 'compute capability'.  If not met, exit
-COMPUTE_CAPABILITY=$(nvidia-smi --query-gpu=name,compute_cap --format=csv | tail -n1 | awk -F", " '{ print $2 }')
-# bc returns 1 if true, 0 if false. We check if it returns 1 (meaning it IS less than the minimum)
-if [ "$(echo "$COMPUTE_CAPABILITY < $COMPUTE_CAPABILITY_MINIMUM_NUMBER" | bc -l)" -eq 1 ]; then
-  echo "ERROR: Detected GPU compute capability of $COMPUTE_CAPABILITY is less than the minimum required ($COMPUTE_CAPABILITY_MINIMUM_NUMBER). Exiting.." | tee -a /var/log/user-data-error.log
-  exit 1
+# Check for minimal 'compute capability'. If not met, exit.
+#
+# THIS USED TO RUN UNCONDITIONALLY, AND THAT WAS A FATAL BUG ON CPU-ONLY
+# INSTANCES. nvidia-smi does not exist on the c8g.xlarge default, so the
+# assignment below exited 127 and `set -euo pipefail` killed the script HERE --
+# before the CPU fallback further down ever ran. The instance never served, and
+# the only evidence was line 127 of a userdata log the operator has to go
+# looking for.
+#
+# Same class as the GPU_COUNT bug the comment below records: a value assigned
+# inside a conditional branch but referenced outside it. That one was fixed by
+# defaulting GPU_COUNT to 0; this one has nothing sensible to default to,
+# because a compute-capability threshold is meaningless without a GPU, so the
+# whole check is skipped instead.
+#
+# TWO guards, and they are not the same question:
+#
+#   command -v nvidia-smi   does the tool exist at all
+#   HAS_GPU = true          did it report a usable device
+#
+# Both are needed. A GPU instance whose driver failed to load has the binary
+# but no device to query, and nvidia-smi then errors rather than printing a
+# capability, which would reintroduce the same abort one layer down.
+if [ "$HAS_GPU" = true ] && command -v nvidia-smi >/dev/null 2>&1; then
+  COMPUTE_CAPABILITY=$(nvidia-smi --query-gpu=name,compute_cap --format=csv | tail -n1 | awk -F", " '{ print $2 }')
+  # bc returns 1 if true, 0 if false. We check if it returns 1 (meaning it IS less than the minimum)
+  if [ "$(echo "$COMPUTE_CAPABILITY < $COMPUTE_CAPABILITY_MINIMUM_NUMBER" | bc -l)" -eq 1 ]; then
+    echo "ERROR: Detected GPU compute capability of $COMPUTE_CAPABILITY is less than the minimum required ($COMPUTE_CAPABILITY_MINIMUM_NUMBER). Exiting.." | tee -a /var/log/user-data-error.log
+    exit 1
+  fi
+else
+  echo "Skipping compute-capability check: no NVIDIA GPU detected (HAS_GPU=$HAS_GPU)."
 fi
 
 # Default values
 MAX_MODEL_LEN=16384
+# Both are assigned inside the "if command -v nvidia-smi" branch above, but
+# referenced unconditionally below. Under set -u an instance without an NVIDIA
+# GPU therefore aborted with "GPU_COUNT: unbound variable" before reaching the
+# CPU fallback, so the fallback path never ran.
+GPU_COUNT=0
+GPU_MEMORY_UTILIZATION=0.90
 # # Cap TENSOR_PARALLEL at 4
 if [ "$GPU_COUNT" -gt 4 ]; then
     TENSOR_PARALLEL=4
@@ -429,6 +461,42 @@ fi
 
 echo "Selected tool-call-parser: $${TOOL_CALL_PARSER} for model $${LLM_MODEL}"
 
+# Pull the image here rather than immediately before docker run.
+#
+# The argument block below has to ask THIS build which options it accepts, and
+# the answer changes whenever the :latest tag moves. Pulling first is what
+# makes the probe meaningful.
+image_name="vllm/vllm-openai:latest"
+# Pull the container image via the cache
+docker pull $${DOCKERHUB_ECR_URL}/$${image_name}
+
+# Which options does this vLLM build actually define?
+#
+# --calculate-kv-scales was removed when the FP8 KV-cache path was reworked.
+# Passing it to a build that no longer defines it aborts startup with
+#   vllm: error: unrecognized arguments: --calculate-kv-scales
+# and the container exits before serving a request, then restart-loops on the
+# same error because of --restart unless-stopped.
+#
+# Probing the image's own help is the only form of this check that stays
+# correct across a moving :latest tag; pinning a version number would drift the
+# moment the image changes. The output is captured into a variable and matched
+# with a case pattern rather than piped into grep -q, because grep -q exits on
+# first match and SIGPIPEs the docker client -- with pipefail set, that makes
+# the pipeline report failure even when the match succeeded.
+VLLM_HELP="$(docker run --rm --entrypoint vllm "$${DOCKERHUB_ECR_URL}/$${image_name}" serve --help 2>/dev/null || true)"
+
+VLLM_KV_SCALES_SUPPORTED=false
+case "$VLLM_HELP" in
+  *--calculate-kv-scales*) VLLM_KV_SCALES_SUPPORTED=true ;;
+esac
+
+if [ "$VLLM_KV_SCALES_SUPPORTED" = true ]; then
+  echo "vLLM build accepts --calculate-kv-scales"
+else
+  echo "vLLM build does not define --calculate-kv-scales; FP8 KV scales are derived internally"
+fi
+
 # Build vLLM arguments (passed AFTER the image)
 if [ -n "$${VLLM_QUANTIZATION}" ] && [ "$${VLLM_QUANTIZATION}" != "none" ]; then
   VLLM_ARGS="$VLLM_ARGS --quantization $${VLLM_QUANTIZATION}"
@@ -440,9 +508,10 @@ if [ -n "$${VLLM_KV_CACHE_DTYPE}" ]; then
   VLLM_ARGS="$VLLM_ARGS --kv-cache-dtype $${VLLM_KV_CACHE_DTYPE}"
 
   # If using FP8 KV cache, calculate scales dynamically to preserve model quality
-  if [ "$${VLLM_KV_CACHE_DTYPE}" = "fp8" ]; then
+  # Only when the pulled build still defines it. See the probe above.
+  if [ "$${VLLM_KV_CACHE_DTYPE}" = "fp8" ] && [ "$VLLM_KV_SCALES_SUPPORTED" = true ]; then
     VLLM_ARGS="$VLLM_ARGS --calculate-kv-scales"
-  fi 
+  fi
 fi
 if [ "$${VLLM_ENFORCE_EAGER}" = "true" ]; then
   VLLM_ARGS="$VLLM_ARGS --enforce-eager"
@@ -450,10 +519,6 @@ fi
 
 echo "vLLM Docker Flags: $DOCKER_FLAGS"
 echo "vLLM Args: $VLLM_ARGS"
-
-image_name="vllm/vllm-openai:latest"
-# Pull the container image via the cache
-docker pull $${DOCKERHUB_ECR_URL}/$${image_name}
 
 echo "Launching $${LLM_FRAMEWORK} container engine..."
 docker run -d \
@@ -464,9 +529,9 @@ docker run -d \
   -p 8000:8000 \
   -v $${VLLM_LOCAL_DIR}:/root/.cache/huggingface:z \
   --shm-size=8g \
-  -e HF_HUB_ENABLE_HF_TRANSFER=1 \
+  -e HF_XET_HIGH_PERFORMANCE=1 \
   $${DOCKERHUB_ECR_URL}/$${image_name} \
-  --model "$CONTAINER_MODEL_PATH" \
+  "$CONTAINER_MODEL_PATH" \
   --port 8000 \
   --max-model-len $${MAX_MODEL_LEN} \
   --tensor-parallel-size $${TENSOR_PARALLEL} \

@@ -117,7 +117,29 @@ variable "az_count" {
 }
 
 variable "enable_database_subnets" {
-  description = "Whether to create database subnets and DB subnet group. This must remain true: the root main.tf deploys the RAG Aurora cluster into module.vpc.database_subnets, so disabling them leaves the cluster's aws_db_subnet_group with no subnet to live in. The two-AZ requirement for that subnet group is enforced globally via azs / az_count, not by this flag."
+  description = <<-EOT
+    Whether to create database subnets and a DB subnet group.
+
+    Default false, which is right for this module taken alone: a VPC with no
+    database tier needs neither, and creating them is pure overhead. The
+    default is deliberately NOT true, because switching it would impose a
+    database tier on every consumer of this module.
+
+    The ROOT configuration of this stack always sets it to true, and a
+    variable validation there enforces that: module.aurora_postgres_bedrock_
+    knowledge_base is deployed into module.vpc.database_subnets, so setting it
+    false at the root leaves the cluster's aws_db_subnet_group with no subnet
+    to live in. That failure is an apply-time AWS error about subnet_ids
+    length, which is why the root guard exists.
+
+    Both prerequisites for the enabled case are checked at plan time by
+    validate_db_subnets in main.tf, not left to apply:
+      - at least two AZs, from azs / az_count
+      - at least two CIDRs in private_db_subnets
+
+    Note this flag is not what enforces the two-AZ rule; it only decides
+    whether the database tier exists at all.
+  EOT
   type        = bool
   default     = false
 }

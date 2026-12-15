@@ -54,6 +54,11 @@ output "rag_cluster_endpoint" {
   value       = module.aurora_postgres_bedrock_knowledge_base.cluster_endpoint
 }
 
+output "rag_cluster_arn" {
+  description = "ARN of the Aurora RAG cluster. Needed by rds-data:ExecuteStatement, which takes --resource-arn rather than a cluster identifier -- the reason an ad-hoc SQL check cannot be built from rag_cluster_endpoint alone. scripts/verify_ingestion.sh derives this itself via describe-db-clusters, which is why the gap went unnoticed."
+  value       = module.aurora_postgres_bedrock_knowledge_base.cluster_arn
+}
+
 output "rag_master_secret_arn" {
   description = "ARN of the RDS-managed master user secret. The ARN is not itself a credential; read the secret with `aws secretsmanager get-secret-value`."
   value       = module.aurora_postgres_bedrock_knowledge_base.secrets_manager_secret_arn
@@ -80,16 +85,30 @@ output "knowledge_base_generation_model_arn" {
     knowledge_base_evaluation_model_id into whichever of the three accepted
     forms applied.
 
-    One model, two callers: the evaluate Lambda uses it today, and
-    module.litellm_gateway will pass the same ARN when it calls
-    RetrieveAndGenerate. Keeping both on one variable is deliberate -- if the
-    proxy generated with a different model, the evaluation baseline would stop
-    describing production.
+    One caller: the evaluate Lambda, which calls RetrieveAndGenerate directly
+    and lets Bedrock generate.
 
-    When the proxy's model invocation is enabled, this is the first entry of
-    its model_arns. A cross-region inference profile needs the underlying
-    foundation-model ARN as well, which cannot be derived here, so pair it
-    with "arn:aws:bedrock:*::foundation-model/*".
+    module.litellm_gateway also holds this ARN in model_arns. Its
+    `local-grounded` route calls bedrock:Retrieve and then dispatches to the
+    self-hosted vLLM, so it never invokes this model and never generates on
+    Bedrock. The ARN is listed because enable_model_invocation = true requires
+    a non-empty model_arns and the root has no other Bedrock generation model
+    to name -- NOT because a knowledge base requires model invocation. An
+    earlier revision of this description said that, and the pairing was
+    removed as wrong about which call the proxy makes.
+
+    The evaluation baseline therefore describes Bedrock generation only, not
+    the proxy's output.
+
+    A cross-region inference profile needs the underlying foundation-model ARN
+    as well, which cannot be derived here, so pair this value with
+    "arn:aws:bedrock:*::foundation-model/*" when enabling model invocation on
+    the proxy.
+
+    An earlier version of this description claimed the proxy invoked this
+    model "for generation after retrieving chunks". It does not: retrieval is
+    on the knowledge base, generation is on the GPU instance, and nothing in
+    this stack calls InvokeModel with this ARN.
   EOT
   value       = module.rag_pipeline.evaluation_model_arn
 }
@@ -250,6 +269,16 @@ output "litellm_alb_zone_id" {
 output "litellm_service_name" {
   description = "Name of the ECS service. Use with `aws ecs update-service --force-new-deployment` to roll the task after a change Terraform cannot see -- a new secret version, for example, which the task reads at start."
   value       = module.litellm_gateway.service_name
+}
+
+output "litellm_cluster_name" {
+  description = "Name of the ECS cluster the proxy service runs in. Exported because the idle/restore procedure scales the service by name, and the cluster name does not follow <project>-<environment> if the gateway module's name_prefix is overridden."
+  value       = module.litellm_gateway.cluster_name
+}
+
+output "litellm_target_group_arn" {
+  description = "ARN of the proxy's ALB target group. Pass to `aws elbv2 describe-target-health`, which is what distinguishes an unregistered target from a registered-but-unhealthy one when the ALB returns 503 -- a distinction no other output or log carries."
+  value       = module.litellm_gateway.target_group_arn
 }
 
 output "litellm_security_group_id" {

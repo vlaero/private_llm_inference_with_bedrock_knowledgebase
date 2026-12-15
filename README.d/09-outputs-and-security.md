@@ -12,22 +12,29 @@
 | `rag_pipeline_queue_url` | Target for `aws sqs send-message` when replaying a parked batch |
 | `rag_pipeline_dlq_url` | Target for `aws sqs receive-message` when inspecting a parked batch |
 | `documents_bucket_arn`, `documents_bucket_id` | Source corpus |
-| `evaluation_results_bucket_id`, `evaluation_results_bucket_arn` | Results store; `RESULTS_BUCKET` for `scripts/verify_ingestion.sh` |
-| `audit_log_bucket_id`, `audit_log_bucket_arn`, `audit_log_delivery_stream_arn`, `audit_log_delivery_stream_name` | Audit store. The bucket id is what `README.d/14-teardown.md` exports before destroy; the stream ARN is what the proxy's `firehose:PutRecord` grant targets. Nothing writes to either until the proxy is deployed, which requires populating its configuration secret |
+| `evaluation_results_bucket_id`, `evaluation_results_bucket_arn` | Results store; `RESULTS_BUCKET` for `scripts/verify_ingestion.sh` and `scripts/compare_evaluations.sh`. Holds `evaluation-results/` for reports and `evaluation-baselines/` for the baseline pointers the compare script writes |
+| `audit_log_bucket_id`, `audit_log_bucket_arn`, `audit_log_delivery_stream_arn`, `audit_log_delivery_stream_name` | Audit store. The bucket id is what `README.d/14-teardown.md` exports before destroy; the stream ARN is what the proxy's `firehose:PutRecord` grant targets. The proxy writes to both once it is serving — verified by `scripts/verify-audit.sh` |
 | `guardrail_id`, `guardrail_arn`, `guardrail_effective_version` | Content safety. `guardrail_arn` is the base ARN an IAM policy grants `bedrock:ApplyGuardrail` on; `guardrail_effective_version` is the value a caller passes as a request parameter |
 | `litellm_config_secret_arn`, `litellm_config_secret_name` | The proxy's configuration secret. Provisional and empty — populate it with `aws secretsmanager put-secret-value` before the Fargate service starts |
-| `knowledge_base_generation_model_arn` | Generation model resolved from `knowledge_base_evaluation_model_id`. Shared by the evaluate Lambda and the proxy so both call `RetrieveAndGenerate` against the same model; a proxy generating with a different one would invalidate the evaluation baseline |
+| `knowledge_base_generation_model_arn` | Generation model resolved from `knowledge_base_evaluation_model_id`. One caller: the evaluate Lambda, which calls `RetrieveAndGenerate` and lets Bedrock generate. `module.litellm_gateway` holds the same ARN in `model_arns`, but its `local-grounded` route calls `Retrieve` and dispatches to the self-hosted vLLM, so it never invokes this model — the ARN is listed only because `enable_model_invocation = true` requires a non-empty `model_arns` and there is no other Bedrock generation model to name. It is **not** because a knowledge base requires model invocation; that pairing was removed as wrong about which call the proxy makes |
 | `litellm_alb_dns_name`, `litellm_alb_zone_id` | The proxy's internal ALB. Resolvable only from inside the VPC; the zone id is for a Route 53 alias record |
-| `litellm_service_name` | Target for `aws ecs update-service --force-new-deployment`, which is how you roll the task after a new secret version |
+| `litellm_service_name`, `litellm_cluster_name` | Targets for `aws ecs update-service`. Rolling the task after a new secret version, and the idle/restore procedure's scale-to-zero, both address the service by name -- and the cluster does not follow `<project>-<environment>` if the gateway module's `name_prefix` is overridden |
+| `litellm_target_group_arn` | Target for `aws elbv2 describe-target-health`. When the ALB returns 503 this is what distinguishes "no registered target" from "registered but unhealthy" |
 | `litellm_security_group_id`, `litellm_alb_security_group_id` | Task SG and ALB SG. The second is the group to add ingress to when making the proxy reachable |
 | `private_zone_id`, `private_zone_name`, `llm_fqdn` | DNS; `llm_fqdn` is computed, no record is created by the module |
 | `nat_eip`, `nat_eip_allocation_id` | Declared in `eip.tf`, not `outputs.tf` |
 | `operator_security_group_id` | Declared in `sg_operator.tf`, not `outputs.tf`. Egress-only SG for a CloudShell VPC session; attach it, then grant it ALB ingress via `litellm_alb_ingress_security_group_ids` |
+| `alarm_topic_arn` | Declared in `alarm-topic.tf`, not `outputs.tf`. The SNS topic created by `create_alarm_topic`, and **null** when that variable is false — so `tofu output -raw alarm_topic_arn` fails rather than printing an empty line. That is deliberate, and is why this row is not folded into the two above: those two are meaningful to read unconditionally, and this one only exists once the topic does |
 
 Every identifier an operator needs for day-to-day work is re-exported at the
-root, so no operational task in this document requires `tofu state show`. The
-`rag_pipeline` module additionally exports `start_pipeline_lambda_name` and
-`sqs_queue_arn`; those two are not re-exported, so read them from state:
+root. Two are not: the `rag_pipeline` module exports
+`start_pipeline_lambda_name` and `sqs_queue_arn`, and neither is re-exported,
+so those are the two read from state rather than from an output.
+
+An earlier revision of this paragraph opened by claiming that *no* operational
+task in this document required `tofu state show` and then supplied two such
+commands in the following lines. A reader resolves that contradiction by
+trusting whichever half they reach first.
 
 ~~~bash
 tofu state show module.rag_pipeline.aws_lambda_function.start_pipeline

@@ -198,9 +198,9 @@ module "evaluation_results_bucket" {
 
 # Sanitised prompt/response audit log.
 #
-# The bucket and the Firehose delivery stream are provisioned here; the
-# producer is module.litellm_gateway, which runs each prompt and response
-# through module.guardrail and then writes with PutRecordBatch. The stream
+# The bucket and the Firehose delivery stream are provisioned here. The
+# producer is module.litellm_gateway: one PutRecord per request, and the
+# request passes module.guardrail on the way in and on the way out. The stream
 # receives no records until the proxy is deployed, which is gated on
 # populating its configuration secret.
 #
@@ -214,6 +214,15 @@ module "audit_log" {
   environment = var.environment
   aws_region  = var.aws_region
 
+  # Delivery-side detection: Firehose accepted a record and could not put it
+  # to S3. The producer-side half lives in module.litellm_gateway, which is
+  # the only place that can see a record Firehose never received.
+  #
+  # local.alarm_topic_arns merges audit_alarm_sns_topic_arns with any topic
+  # created by create_alarm_topic, so one decision at the root reaches every
+  # alarm in the stack.
+  alarm_sns_topic_arns = local.alarm_topic_arns
+
   tags = var.tags
 }
 
@@ -221,8 +230,8 @@ module "audit_log" {
 #
 # Wired at the root rather than inside a workload module because the guardrail
 # is a single account-wide resource that more than one caller can reference:
-# module.litellm_gateway applies it to prompts and responses, and a future
-# application could pass the same ARN to RetrieveAndGenerate's
+# module.litellm_gateway applies it to the prompt and to the response, and a
+# future application could pass the same ARN to RetrieveAndGenerate's
 # guardrailConfiguration. guardrail_arn is exported for that purpose.
 #
 # The policy below is a starting baseline, kept inline so the whole control
@@ -451,6 +460,9 @@ module "rag_pipeline" {
   knowledge_base_id       = module.aurora_postgres_bedrock_knowledge_base.knowledge_base_id
   data_source_id          = module.aurora_postgres_bedrock_knowledge_base.data_source_id
   golden_dataset_s3_uri   = var.golden_dataset_s3_uri
+  # Null (the default) omits the second evaluation entirely. See the variable
+  # description for what the dataset is, and why it is not a safety set.
+  out_of_corpus_dataset_s3_uri = var.out_of_corpus_dataset_s3_uri
   aws_region              = var.aws_region
   results_bucket_arn      = module.evaluation_results_bucket.bucket_arn
   results_prefix          = var.evaluation_results_bucket_folder
@@ -460,7 +472,15 @@ module "rag_pipeline" {
   # target. Both have module defaults, so passing them from the root is only
   # about making them adjustable per environment without editing the module.
   evaluation_number_of_results = var.rag_pipeline_number_of_results
-  alarm_sns_topic_arns         = var.rag_pipeline_alarm_sns_topic_arns
+
+  # concat rather than a bare pass-through: rag_pipeline_alarm_sns_topic_arns
+  # stays the pipeline-specific override, and local.alarm_topic_arns adds
+  # whatever the stack-wide choice produced. An operator who sets neither gets
+  # an empty list, which is the documented do-nothing default.
+  alarm_sns_topic_arns = distinct(concat(
+    var.rag_pipeline_alarm_sns_topic_arns,
+    local.alarm_topic_arns,
+  ))
 
   vpc_security_group_ids = [module.security_groups.sg_app.security_group_id]
   vpc_id                 = module.vpc.vpc_id
@@ -478,9 +498,24 @@ module "rag_pipeline" {
 # turn a stack whose design goal is "no public application ingress" into one
 # with a public ALB.
 #
-# A plan-time precondition refuses to plan while the configuration secret is
-# empty (config_secret_version_written), so put-secret-value is a prerequisite
-# of the first apply rather than a post-deploy step.
+# FIRST APPLY IS TWO-PHASE, and an earlier revision of this comment described
+# it wrongly as "put-secret-value is a prerequisite of the first apply". It
+# cannot be: the secret does not exist until an apply creates it.
+#
+# On a naive full apply, this module's data.aws_secretsmanager_secret_version
+# is deferred to apply because the secret ARN is unknown at plan. The secret is
+# then created without a version, and the read fails with Secrets Manager's
+#
+#   can't find the specified secret value for staging label: AWSCURRENT
+#
+# which names neither the secret nor the ordering. The recovery is a
+# put-secret-value and a re-apply, but the first run is wasted:
+#
+#   tofu apply -target=module.litellm_config_secret
+#   aws secretsmanager put-secret-value \
+#     --secret-id "$(tofu output -raw litellm_config_secret_name)" \
+#     --secret-string file://litellm-config.yaml
+#   tofu apply
 module "litellm_gateway" {
   source = "./modules/workloads/litellm-gateway"
 
@@ -495,11 +530,22 @@ module "litellm_gateway" {
   guardrail_arn             = module.guardrail.guardrail_arn
   audit_delivery_stream_arn = module.audit_log.delivery_stream_arn
 
-  # The proxy owns retrieval, so the knowledge base grant AND the generation
-  # model must both be present: RetrieveAndGenerate authorises the model
-  # underneath the KB separately from the KB itself. The precondition on
-  # validate_gateway_iam rejects the combination where only one of the three
-  # is configured.
+  # PutRecord takes the stream name, not the ARN. Both are passed so the
+  # callback and the IAM grant cannot disagree; the precondition on
+  # validate_gateway_iam rejects the half-configured case at plan time.
+  audit_delivery_stream_name = module.audit_log.delivery_stream_name
+
+  # Producer-side detection. A record the callback failed to send never reaches
+  # Firehose, so nothing in the audit-log module can notice it; the alarm is
+  # built on a metric filter over this module's own task log.
+  audit_drop_alarm_topic_arns = local.alarm_topic_arns
+
+  # Used by the proxy's `local-grounded` model entry, which retrieves from this
+  # knowledge base before dispatching to the self-hosted model. The action
+  # exercised is bedrock:Retrieve, not RetrieveAndGenerate: LiteLLM's vector
+  # store registry retrieves chunks and prepends them, leaving generation to the
+  # named model -- which is why the GPU instance still produces the answer. See
+  # "Knowledge-base retrieval" in README.d/03-architecture.md.
   knowledge_base_id       = module.aurora_postgres_bedrock_knowledge_base.knowledge_base_id
   enable_model_invocation = true
   model_arns = [
@@ -540,6 +586,64 @@ module "litellm_gateway" {
   # a working proxy that nothing can reach.
   alb_ingress_cidr_blocks        = var.litellm_alb_ingress_cidr_blocks
   alb_ingress_security_group_ids = var.litellm_alb_ingress_security_group_ids
+
+  # Must match the architecture the image was actually built for. The module
+  # default is ARM64, which main-stable supports; this exists so a tag without
+  # an arm64 variant does not require editing the module.
+  cpu_architecture = var.litellm_cpu_architecture
+
+  # Both are passed so the root's sizing reaches the task definition. This is
+  # no longer an OOM correction at the module boundary: the module's memory
+  # default is now 2048, the value that failure was fixed with, so the two
+  # levels agree on memory.
+  #
+  # They can differ, and CPU still does:
+  #
+  #   task_memory   2048 at both levels.
+  #   task_cpu      root 1024, module 512. That gap is the 120 s startPeriod
+  #                 covering LiteLLM's import graph on a shared half-vCPU, NOT
+  #                 the OOM.
+  #
+  # Raising CPU does not stop a hard memory limit from SIGKILLing the process,
+  # and the previous wording implied these two were passed to correct the OOM.
+  # Both variables carry that distinction in their own descriptions; this is
+  # the point where a reader would otherwise re-derive it wrongly.
+  task_cpu    = var.litellm_task_cpu
+  task_memory = var.litellm_task_memory
+
+  # An inactivity timer, not a request timer: a non-streamed generation sends
+  # no bytes while vLLM works, so the module's 60 s default severs a slow
+  # reasoning response at the load balancer and reports it as a 504.
+  alb_idle_timeout = var.litellm_alb_idle_timeout
+
+  # The module default is /health/readiness, which fails while no inference
+  # instance is running and turns every ALB response into a 503. Exposed so a
+  # deployment without Spot capacity can probe liveness instead and get the
+  # proxy's own error rather than the load balancer's.
+  health_check_path = var.litellm_health_check_path
+
+  # Default INFO. DEBUG shows the request LiteLLM SENT -- URL, headers and JSON
+  # body -- and does NOT show the botocore exception behind a guardrail 403.
+  # That is measured rather than assumed, and this comment used to claim the
+  # opposite, which sent at least one investigation looking for a log line
+  # that is never emitted.
+  #
+  # What DEBUG is good for is confirming the body is well formed, and seeing
+  # the Authorization header masked as "Be****ed" once the bearer-token defect
+  # is understood. See the variable description and "Guardrail application" in
+  # README.d/03-architecture.md.
+  log_level = var.litellm_log_level
+
+  # Diagnostic only; see the variable description. Grants a shell in the task
+  # as the task role, which answers "does the AWS call work at all under this
+  # role" -- and NOT "why did LiteLLM's own request fail".
+  #
+  # Measured: when the guardrail 403 was finally explained, a boto3 call from
+  # that shell SUCCEEDED (it returned action=NONE) while LiteLLM's own call
+  # failed, because the defect was in the request LiteLLM built rather than in
+  # the permission. A successful shell call means "IAM is fine, look at what
+  # the hook sends", not "there is nothing to diagnose".
+  enable_execute_command = var.litellm_enable_execute_command
 
   tags = var.tags
 }

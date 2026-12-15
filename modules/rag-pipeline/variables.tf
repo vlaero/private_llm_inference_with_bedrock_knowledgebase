@@ -89,6 +89,25 @@ variable "golden_dataset_s3_uri" {
   description = "S3 URI of the JSONL golden dataset (e.g. s3://bucket/key.jsonl). The evaluation Lambda reads it via s3:GetObject; the IAM policy is scoped to this exact object, so changing the URI changes the granted permissions. Must NOT be inside the ingestion scope -- see the precondition on terraform_data.validate_golden_dataset_separation in main.tf."
 }
 
+variable "out_of_corpus_dataset_s3_uri" {
+  type        = string
+  default     = null
+  description = <<-EOT
+    Optional second dataset: questions the corpus cannot answer.
+
+    Null (the default) leaves this module's behaviour exactly as it was
+    before the variable existed -- no second S3 object in the evaluate
+    role's ReadGoldenDataset statement, no OUT_OF_CORPUS_DATASET_URI on the
+    Lambda, and the ASL's CheckOutOfCorpusConfigured routes straight to
+    PipelineSucceeded. A deployment that does not opt in pays nothing beyond
+    a Pass state and a Choice on every execution.
+
+    See the root variable of the same name for what the dataset is, the
+    fields the handler reads, and why it is not a safety set. The controller
+    is the root; this module only consumes what it is given.
+  EOT
+}
+
 variable "knowledge_base_id" {
   type = string
 }
@@ -137,6 +156,20 @@ variable "evaluation_model_id" {
     Per-item failures do not fail the execution -- the handler catches them --
     so a wrong form here shows up as aggregate.failed in the report, not as a
     failed Step Functions run.
+
+    Form 2 is also the only CROSS-REGION call this stack makes. apac., us.,
+    eu. and us-gov. are system-defined profiles spanning a whole geography, and
+    neither the caller nor an application profile can narrow them. Ingestion
+    (the embedding model) and the proxy (Retrieve plus a local GPU) both stay
+    in aws_region; only this Lambda's RetrieveAndGenerate may be served from a
+    peer region, carrying the retrieved chunks with it.
+
+    A form 1 or form 3 model that is invocable on demand in aws_region removes
+    that hop and makes the whole stack single-region. Narrowing the candidates
+    is not deciding it: check all four gates reported by
+    get-foundation-model-availability, including the agreement, which is the
+    one most easily missed. See the note on the root
+    knowledge_base_evaluation_model_id variable for the procedure.
   EOT
 
   validation {
@@ -200,6 +233,33 @@ variable "alarm_sns_topic_arns" {
     Any topic supplied must permit cloudwatch.amazonaws.com to sns:Publish, or
     the alarm still fires but the notification is dropped.
   EOT
+}
+
+variable "lambda_log_retention_days" {
+  description = <<-EOT
+    Retention for the log groups of the three Lambdas this module creates:
+    start-kb-pipeline, discover-job and evaluate.
+
+    The groups are declared in main.tf rather than left to the runtime. Without
+    a declared group each Lambda creates one on first invocation with no
+    expiry at all, so CloudWatch keeps those logs forever and bills monthly for
+    the storage. This variable is what bounds them.
+
+    14 matches aws_cloudwatch_log_group.sfn in the same file, and the ECS task
+    group and the audit-log stream in the workload modules. Raise it for a
+    pipeline whose failures need longer investigation; the ingestion path's own
+    history is better evidence than 14 days of Lambda logs.
+
+    A change here is applied in place: CloudWatch keeps existing log streams and
+    only alters when they expire. Nothing is deleted by lowering it.
+  EOT
+  type        = number
+  default     = 14
+
+  validation {
+    condition     = contains([1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653], var.lambda_log_retention_days)
+    error_message = "lambda_log_retention_days must be a value CloudWatch Logs accepts: 1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288 or 3653."
+  }
 }
 
 variable "tags" {

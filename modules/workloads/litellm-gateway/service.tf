@@ -42,6 +42,11 @@ resource "aws_ecs_service" "this" {
     rollback = true
   }
 
+  # See var.enable_execute_command. Off by default: it grants a shell in the
+  # task as the task role, which is a diagnostic capability rather than
+  # something to leave running.
+  enable_execute_command = var.enable_execute_command
+
   # Replica count is operational, not declarative: a manual scale or a future
   # autoscaling target must not show as a perpetual plan diff. Same reasoning
   # as asg_desired_capacity on the EC2 stack.

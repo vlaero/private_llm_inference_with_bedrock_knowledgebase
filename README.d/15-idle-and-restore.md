@@ -21,26 +21,40 @@ last few dollars needs a current number rather than this one.
 
 | Resource | Unit rate | Monthly at defaults |
 |---|---|---|
-| Interface VPC endpoints | $0.01 per endpoint-AZ-hour | **~$175–197** (8–9 × 3 AZs × $0.01 × 730) |
+| Interface VPC endpoints | $0.01 per endpoint-AZ-hour | endpoints × AZs × $0.01 × 730 |
 | NAT gateway | $0.045/hour | ~$33 |
 | Internal ALB | $0.0225/hour | ~$16 |
 | Aurora Serverless v2 | $0.12 per ACU-hour | ~$44 at `min_acus = 0.5` |
-| Spot ASG, one instance | varies by type and Spot price | ~$30–60 |
-| Fargate, two tasks | $0.02048/hour each | ~$30 |
-| Elastic IP, unattached | $0.005/hour | $3.60 |
+| Spot ASG, one instance | varies by type and Spot price | **$40–60 CPU; $200–330 GPU** |
+| Fargate, two tasks | scales with `litellm_task_cpu` / `litellm_task_memory` | **~$30 at 512/1024; ~$80 at 1024/2048** |
+| Elastic IP | $0.005/hour, billed whether attached or not | $3.60 |
 | Secrets Manager, three secrets | $0.40 per secret | $1.20 |
 | S3 / ECR / CloudWatch storage | per GB-month | a few dollars |
 
-Nine interface endpoints are on by default. A region that does not publish
-`bedrock_agent_runtime` — ap-southeast-4 is one — runs at eight, which is why
-the range above is $175–197 rather than a single figure.
+Both factors in that formula vary per deployment, which is why the row is a
+formula rather than a figure:
 
-The S3 endpoint is a **Gateway** endpoint: it attaches to route tables rather
-than subnets and bills nothing. It is never worth idling.
+- **Endpoint count.** Nine are on by default; the tenth default, `s3`, is a
+  **Gateway** endpoint — it attaches to route tables rather than subnets,
+  bills nothing, and is never worth idling. A region that does not publish
+  `bedrock_agent_runtime` — ap-southeast-4 is one — runs at eight.
+- **AZ count.** The effective count is `min(az_count, length(azs))`, not
+  `length(azs)`. `modules/vpc` slices the list — `final_azs =
+  slice(local.azs, 0, min(var.az_count, length(local.azs)))` — so `az_count`
+  caps it even when `use_az_count = false`, and three `azs` entries with
+  `az_count = 2` silently deploy two. With `use_az_count = true` the list
+  comes from the region and `azs` is ignored entirely.
+
+At three AZs the fleet is $175–197/month. At two AZs it is **~$131** — about
+$45 less, which is more than the ALB costs. Read both numbers off the plan
+rather than assuming either.
 
 ### Tier 1 — compute off
 
-Saves roughly **$110/month**. Restore is two CLI calls and about two minutes.
+Saves roughly **$110/month on a CPU instance, and much more on a GPU one**.
+A single `g6.xlarge` is several times the cost of the `c8g.xlarge` default, so
+the ASG is usually the largest line in a GPU deployment — larger than the
+endpoint fleet. Restore is two CLI calls and about two minutes.
 
 The ASG and the ECS service both ignore `desired_count` after creation, so
 neither is controlled through Terraform and neither produces a plan diff when
@@ -50,12 +64,15 @@ scaled by hand.
 P=myapp-dev   # <project>-<environment>
 
 # Proxy first, so nothing is forwarding while the model disappears.
+# Cluster and service come from outputs: the gateway module's name_prefix can
+# be overridden, in which case they no longer follow <project>-<environment>.
 aws ecs update-service \
-  --cluster "$P-litellm-cluster" \
-  --service "$P-litellm-service" \
+  --cluster "$(tofu output -raw litellm_cluster_name)" \
+  --service "$(tofu output -raw litellm_service_name)" \
   --desired-count 0
 
-# Then the inference instances.
+# Then the inference instances. The ASG name has no output and is not
+# overridable, so deriving it from $P is safe here.
 aws autoscaling set-desired-capacity \
   --auto-scaling-group-name "$P-spot-asg" \
   --desired-capacity 0
@@ -68,9 +85,29 @@ tofu apply -var-file=dev.tfvars
 `min_acus = 0` enables auto-pause. The cluster stops billing for compute after
 `aurora_postgres_seconds_until_auto_pause` (default 300 s) with no connections
 — it does not stop instantly, and the setting is silently not honoured if the
-engine version does not support scale-to-zero. Confirm with
-`aws rds describe-db-clusters` after ten minutes idle rather than assuming it
-from the apply.
+engine version does not support scale-to-zero.
+
+`aws rds describe-db-clusters` cannot confirm a pause: a paused Serverless v2
+cluster still reports `Status: available`, and
+`ServerlessV2ScalingConfiguration.MinCapacity` reports the configured floor
+rather than the current capacity. Both read identically whether the cluster is
+paused or billing continuously. Check the CloudWatch metric instead:
+
+~~~bash
+aws cloudwatch get-metric-statistics --region "$TF_VAR_aws_region" \
+  --namespace AWS/RDS --metric-name ServerlessDatabaseCapacity \
+  --dimensions Name=DBClusterIdentifier,Value=myapp-dyn-dev-dyn-rag-cluster \
+  --start-time "$(date -u -d '3 hours ago' +%Y-%m-%dT%H:%M:%SZ)" \
+  --end-time   "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  --period 300 --statistics Maximum
+~~~
+
+A `Maximum` that reaches 0 confirms the pause. One that never drops below 0.5
+means the engine is accepting the setting and ignoring it, which is the state
+that bills ~$44/month while looking idle.
+
+The cluster identifier above is `<project>-<environment>-rag-cluster`; adjust
+it if either differs from `myapp-dyn` / `dev-dyn`.
 
 **Restore, in this order:**
 
@@ -85,15 +122,38 @@ aws autoscaling set-desired-capacity \
   --desired-capacity 1
 
 # 2. Wait for the model endpoint, not just the instance.
-until curl -sf "http://$(tofu output -raw llm_fqdn):8000/v1/models" >/dev/null; do
+#
+#    The port and path follow llm_framework: vLLM serves on 8000 at
+#    /v1/models, Ollama on 11434 at /api/tags. Neither is a root output -- the
+#    port derives from var.llm_framework inside the security-groups module --
+#    so use the line that matches this deployment.
+#
+#    An earlier revision hardcoded the vLLM form. On an Ollama deployment,
+#    which is the default for this stack, that loops forever: nothing ever
+#    answers on 8000, so the restore appears to hang with no output.
+MODEL_URL="http://$(tofu output -raw llm_fqdn):8000/v1/models"     # vllm
+# MODEL_URL="http://$(tofu output -raw llm_fqdn):11434/api/tags"   # ollama
+until curl -sf "$MODEL_URL" >/dev/null; do
   sleep 15
 done
 
 # 3. Now the proxy.
 aws ecs update-service \
-  --cluster "$P-litellm-cluster" \
-  --service "$P-litellm-service" \
+  --cluster "$(tofu output -raw litellm_cluster_name)" \
+  --service "$(tofu output -raw litellm_service_name)" \
   --desired-count 2
+~~~
+
+**That ordering assumes the target group is probing `/health/readiness`**, the
+default. If `litellm_health_check_path` was set to `/health/liveliness` — which
+is the right override while no upstream exists — the proxy registers healthy
+with no vLLM behind it and the ordering does not matter. The cost is that a
+dead vLLM then keeps the task in service, returning 500s instead of being
+removed from the target group. Revert the override as part of the restore:
+
+~~~bash
+unset TF_VAR_litellm_health_check_path
+tofu apply -target=module.litellm_gateway
 ~~~
 
 Aurora resumes on the first connection, so there is no third step unless you
@@ -101,8 +161,10 @@ also raised `min_acus`; that is a tfvars edit and an apply.
 
 ### Tier 2 — endpoint fleet off
 
-Adds roughly **$175/month** of saving on top of Tier 1. Restore is one apply
-plus a few minutes for the endpoints to provision and their ENIs to register.
+Saves roughly **$131/month at two AZs, $175–197 at three** — the same formula
+as the table above, because this tier disables the whole interface fleet and
+leaves only the free `s3` Gateway endpoint. Restore is one apply plus a few
+minutes for the endpoints to provision and their ENIs to register.
 
 ~~~hcl
 # In dev.tfvars, on top of the Tier 1 changes.
@@ -163,7 +225,13 @@ tofu apply -var-file=dev.tfvars
 
 ### Tier 3 — NAT off
 
-Adds about **$29/month net** ($33 saved, $3.60 for the retained address).
+Saves about **$33/month**. The Elastic IP is retained, and it bills $3.60
+either way — public IPv4 addresses have been charged whether attached or not
+since February 2024 — so it is not an offsetting cost.
+
+An earlier revision said "$29/month net", counting the address as newly billed
+once the NAT gateway released it, and the table above labelled the row
+"unattached" for the same reason. Both understated the tier's saving by $3.60.
 Restore is one apply.
 
 ~~~hcl
@@ -209,10 +277,19 @@ aws autoscaling describe-auto-scaling-groups \
   --output table
 
 # 2. The model endpoint answers. This is the dependency the proxy waits on.
-curl -s "http://$(tofu output -raw llm_fqdn):8000/v1/models"
+#    Port and path follow llm_framework -- 8000/v1/models for vLLM,
+#    11434/api/tags for Ollama, which is this stack's default.
+curl -s "http://$(tofu output -raw llm_fqdn):8000/v1/models"      # vllm
+# curl -s "http://$(tofu output -raw llm_fqdn):11434/api/tags"    # ollama
 
 # 3. The proxy answers, and its config survived (an empty answer array here
 #    means the config was not loaded, not that the proxy is down).
+#
+#    The ALB is INTERNAL, so this only works from inside the VPC and from a
+#    source the ALB security group accepts -- a CloudShell VPC environment or
+#    a bastion with litellm_alb_ingress_security_group_ids set. Run from a
+#    laptop it fails by hanging, which is indistinguishable from a dead
+#    target group.
 curl -s "http://$(tofu output -raw litellm_alb_dns_name)/v1/models" \
   -H "Authorization: Bearer $LITELLM_MASTER_KEY"
 
