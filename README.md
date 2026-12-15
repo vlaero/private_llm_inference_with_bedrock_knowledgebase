@@ -124,6 +124,16 @@ metrics are added. Regional
 endpoint availability is called out where it affects default behaviour
 (notably `bedrock-agent-runtime` in ap-southeast-4).
 
+An evaluation **baseline** is recorded — one pointer per dataset kind
+(`in_corpus`, `out_of_corpus`) under `evaluation-baselines/` in the
+evaluation-results bucket, set 2026-12-15 from the first pair of reports
+carrying `metadata.ingestion_job`. View it with
+`./scripts/compare_evaluations.sh --show-baselines`, compare a new report
+against it with `--against-baseline <report>`, and re-baseline with
+`--set-baseline <report>`. The reference reports, the conditions each was
+recorded under, and the comparability checks that guard a comparison are in
+[Comparing reports and recording a baseline](#comparing-reports-and-recording-a-baseline).
+
 The guardrail module publishes an immutable version and the proxy applies it on
 both the prompt path and the response path. `scripts/verify-guardrail.sh` proves
 the request half: a benign prompt is answered, and a prompt-injection attempt is
